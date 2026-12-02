@@ -1,0 +1,490 @@
+openapi: 3.1.0
+info:
+  title: PulseFind AR — Cloud Sync API
+  version: 1.0.0
+  summary: Synchronisation des trackers BLE Find My, dernières positions hybrides GPS/AR et profils d'étalonnage radio indoor.
+  description: >
+    Contrat OpenAPI 3.1 Contract-First du module cloud-sync de Kiwi Tracker (PulseFind AR).
+    Toutes les erreurs respectent la norme RFC 9457 (application/problem+json), les mutations exigent
+    un jeton OIDC/JWT Bearer ainsi qu'un en-tête Idempotency-Key (UUID v4), et propagent le contexte W3C OpenTelemetry (traceparent).
+servers:
+  - url: http://localhost:8080
+    description: Quarkus Dev Server / Quarkus Dev MCP
+
+tags:
+  - name: Trackers
+    description: Inventaire des trackers BLE Find My et synchronisation des positions connues.
+  - name: CalibrationProfiles
+    description: Profils d'atténuation radio Log-Distance (TxPower à 1 m, exposant n, sigma RF).
+
+paths:
+  /api/v1/trackers:
+    get:
+      tags: [Trackers]
+      operationId: listTrackers
+      summary: Liste les trackers enregistrés et leur dernière position connue
+      parameters:
+        - $ref: "#/components/parameters/TraceparentHeader"
+      responses:
+        "200":
+          description: Liste des trackers
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TrackerResponse"
+        "500":
+          $ref: "#/components/responses/InternalErrorProblem"
+
+    post:
+      tags: [Trackers]
+      operationId: registerTracker
+      summary: Enregistre un nouveau tracker BLE verrouillé par proximité
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+        - $ref: "#/components/parameters/TraceparentHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrackerRegistrationRequest"
+      responses:
+        "201":
+          description: Tracker enregistré avec succès
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrackerResponse"
+        "200":
+          description: Rejeu idempotent retournant le tracker déjà créé pour cet Idempotency-Key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrackerResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestProblem"
+        "401":
+          $ref: "#/components/responses/UnauthorizedProblem"
+        "403":
+          $ref: "#/components/responses/ForbiddenProblem"
+        "409":
+          $ref: "#/components/responses/ConflictProblem"
+        "422":
+          $ref: "#/components/responses/UnprocessableProblem"
+        "500":
+          $ref: "#/components/responses/InternalErrorProblem"
+
+  /api/v1/trackers/{trackerId}/last-sighting:
+    put:
+      tags: [Trackers]
+      operationId: upsertLastSighting
+      summary: Synchronise la dernière position GPS/AR connue d'un tracker
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: trackerId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+        - $ref: "#/components/parameters/TraceparentHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SightingUpsertRequest"
+      responses:
+        "200":
+          description: Position synchronisée (ou rejeu idempotent)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrackerResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestProblem"
+        "401":
+          $ref: "#/components/responses/UnauthorizedProblem"
+        "403":
+          $ref: "#/components/responses/ForbiddenProblem"
+        "404":
+          $ref: "#/components/responses/NotFoundProblem"
+        "409":
+          $ref: "#/components/responses/ConflictProblem"
+        "422":
+          $ref: "#/components/responses/UnprocessableProblem"
+        "500":
+          $ref: "#/components/responses/InternalErrorProblem"
+
+  /api/v1/calibration-profiles:
+    get:
+      tags: [CalibrationProfiles]
+      operationId: listCalibrationProfiles
+      summary: Liste les profils d'étalonnage radio indoor partagés
+      parameters:
+        - $ref: "#/components/parameters/TraceparentHeader"
+      responses:
+        "200":
+          description: Liste des profils radio
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CalibrationProfileResponse"
+        "500":
+          $ref: "#/components/responses/InternalErrorProblem"
+
+  /api/v1/calibration-profiles/{modelCode}:
+    put:
+      tags: [CalibrationProfiles]
+      operationId: upsertCalibrationProfile
+      summary: Crée ou met à jour un profil d'étalonnage RSSI / Log-Distance
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: modelCode
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[A-Z0-9_-]{3,48}$"
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+        - $ref: "#/components/parameters/TraceparentHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CalibrationProfileUpsertRequest"
+      responses:
+        "200":
+          description: Profil d'étalonnage enregistré
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CalibrationProfileResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestProblem"
+        "401":
+          $ref: "#/components/responses/UnauthorizedProblem"
+        "403":
+          $ref: "#/components/responses/ForbiddenProblem"
+        "409":
+          $ref: "#/components/responses/ConflictProblem"
+        "422":
+          $ref: "#/components/responses/UnprocessableProblem"
+        "500":
+          $ref: "#/components/responses/InternalErrorProblem"
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Jeton OIDC/JWT RS256 requis sur toutes les opérations mutatives.
+
+  parameters:
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Clé d'idempotence UUID v4 garantissant l'absence de doublon lors des reprises réseau mobiles.
+      schema:
+        type: string
+        format: uuid
+    TraceparentHeader:
+      name: traceparent
+      in: header
+      required: false
+      description: En-tête W3C Trace Context OpenTelemetry (00-traceId-spanId-flags).
+      schema:
+        type: string
+        pattern: "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
+
+  responses:
+    BadRequestProblem:
+      description: Requête syntaxiquement invalide ou en-tête obligatoire manquant (RFC 9457)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    UnauthorizedProblem:
+      description: Jeton OIDC/JWT absent, expiré ou signature invalide (RFC 9457)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    ForbiddenProblem:
+      description: Droits insuffisants pour modifier cette ressource (RFC 9457)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    NotFoundProblem:
+      description: Ressource introuvable (RFC 9457)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    ConflictProblem:
+      description: Réutilisation d'un Idempotency-Key avec une charge utile différente (RFC 9457)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    UnprocessableProblem:
+      description: Violation des contraintes métier ou physiques (RFC 9457)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    InternalErrorProblem:
+      description: Erreur serveur interne normalisée sans fuite d'implémentation (RFC 9457)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+
+  schemas:
+    TrackerRegistrationRequest:
+      type: object
+      required:
+        - label
+        - modelCode
+        - companyIdHex
+        - calibratedTxPowerAt1m
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 80
+          examples: ["Clés Maison UGREEN"]
+        modelCode:
+          type: string
+          pattern: "^[A-Z0-9_-]{3,48}$"
+          examples: ["UGREEN-FINETRACK-V1"]
+        companyIdHex:
+          type: string
+          pattern: "^0x[0-9A-Fa-f]{4}$"
+          examples: ["0x004C"]
+        payloadTypeHex:
+          type: ["string", "null"]
+          pattern: "^0x[0-9A-Fa-f]{2}$"
+          examples: ["0x12"]
+        serviceUuids:
+          type: array
+          items:
+            type: string
+          default: ["FD44"]
+        calibratedTxPowerAt1m:
+          type: number
+          minimum: -90.0
+          maximum: -20.0
+          examples: [-59.0]
+
+    SightingUpsertRequest:
+      type: object
+      required:
+        - latitude
+        - longitude
+        - confidence
+        - recordedAt
+      properties:
+        latitude:
+          type: number
+          minimum: -90.0
+          maximum: 90.0
+          examples: [48.8566]
+        longitude:
+          type: number
+          minimum: -180.0
+          maximum: 180.0
+          examples: [2.3522]
+        altitudeMeters:
+          type: ["number", "null"]
+          examples: [35.4]
+        distanceMeters:
+          type: ["number", "null"]
+          minimum: 0.0
+          examples: [1.4]
+        confidence:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+          examples: [0.82]
+        sourceMode:
+          type: string
+          enum: [GPS_MACRO, BLE_CALIBRATION, AR_PRECISION_LOCK]
+          default: AR_PRECISION_LOCK
+        recordedAt:
+          type: string
+          format: date-time
+
+    LastSighting:
+      type: object
+      required:
+        - latitude
+        - longitude
+        - confidence
+        - sourceMode
+        - recordedAt
+      properties:
+        latitude:
+          type: number
+        longitude:
+          type: number
+        altitudeMeters:
+          type: ["number", "null"]
+        distanceMeters:
+          type: ["number", "null"]
+        confidence:
+          type: number
+        sourceMode:
+          type: string
+          enum: [GPS_MACRO, BLE_CALIBRATION, AR_PRECISION_LOCK]
+        recordedAt:
+          type: string
+          format: date-time
+
+    TrackerResponse:
+      type: object
+      required:
+        - id
+        - label
+        - modelCode
+        - companyIdHex
+        - serviceUuids
+        - calibratedTxPowerAt1m
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        label:
+          type: string
+        modelCode:
+          type: string
+        companyIdHex:
+          type: string
+        payloadTypeHex:
+          type: ["string", "null"]
+        serviceUuids:
+          type: array
+          items:
+            type: string
+        calibratedTxPowerAt1m:
+          type: number
+        lastSighting:
+          oneOf:
+            - $ref: "#/components/schemas/LastSighting"
+            - type: "null"
+        updatedAt:
+          type: string
+          format: date-time
+
+    CalibrationProfileUpsertRequest:
+      type: object
+      required:
+        - displayName
+        - txPowerAt1m
+        - pathLossExponent
+        - rfSigma
+      properties:
+        displayName:
+          type: string
+          minLength: 2
+          maxLength: 80
+          examples: ["UGREEN FineTrack Indoor Standard"]
+        txPowerAt1m:
+          type: number
+          minimum: -90.0
+          maximum: -20.0
+          examples: [-59.0]
+        pathLossExponent:
+          type: number
+          minimum: 1.5
+          maximum: 5.0
+          examples: [2.6]
+        rfSigma:
+          type: number
+          minimum: 1.0
+          maximum: 12.0
+          examples: [4.5]
+
+    CalibrationProfileResponse:
+      type: object
+      required:
+        - modelCode
+        - displayName
+        - txPowerAt1m
+        - pathLossExponent
+        - rfSigma
+        - updatedAt
+      properties:
+        modelCode:
+          type: string
+        displayName:
+          type: string
+        txPowerAt1m:
+          type: number
+        pathLossExponent:
+          type: number
+        rfSigma:
+          type: number
+        updatedAt:
+          type: string
+          format: date-time
+
+    ValidationFieldError:
+      type: object
+      required:
+        - field
+        - message
+      properties:
+        field:
+          type: string
+        message:
+          type: string
+
+    ProblemDetails:
+      type: object
+      description: Format d'erreur normalisé RFC 9457 (application/problem+json)
+      required:
+        - type
+        - title
+        - status
+        - detail
+        - instance
+        - traceId
+      properties:
+        type:
+          type: string
+          format: uri
+          examples: ["https://pulsefind.kiwi/problems/validation-error"]
+        title:
+          type: string
+          examples: ["Unprocessable Entity"]
+        status:
+          type: integer
+          examples: [422]
+        detail:
+          type: string
+          examples: ["Le champ txPowerAt1m doit être compris entre -90.0 et -20.0 dBm."]
+        instance:
+          type: string
+          examples: ["/api/v1/calibration-profiles/UGREEN-FINETRACK-V1"]
+        traceId:
+          type: string
+          examples: ["4bf92f3577b34da6a3ce929d0e0e4736"]
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ValidationFieldError"
