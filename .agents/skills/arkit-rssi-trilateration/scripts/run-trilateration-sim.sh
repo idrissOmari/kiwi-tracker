@@ -8,7 +8,20 @@ if [ ! -d "$PACKAGE_DIR" ]; then
   exit 1
 fi
 
+EXTRA_FLAGS=()
+CLT_FW="/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
+CLT_PLUGINS="/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing"
+if [ "$(xcode-select -p 2>/dev/null || true)" = "/Library/Developer/CommandLineTools" ] && [ -d "$CLT_FW" ]; then
+  EXTRA_FLAGS+=(
+    -Xswiftc "-F$CLT_FW"
+    -Xswiftc -plugin-path -Xswiftc "$CLT_PLUGINS"
+    -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays
+    -Xlinker "-F$CLT_FW"
+    -Xlinker -rpath -Xlinker "$CLT_FW"
+  )
+fi
+
 echo "🔍 Compilation et exécution des simulations Monte-Carlo (Swift 6)..."
-swift test --package-path "$PACKAGE_DIR" --filter TrilaterationEngineTests
+swift test --package-path "$PACKAGE_DIR" --filter TrilaterationEngineTests "${EXTRA_FLAGS[@]}"
 
 echo "✅ Convergence du filtre particulaire validée."
