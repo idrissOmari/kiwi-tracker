@@ -1,0 +1,32 @@
+# macOS
+.DS_Store
+
+# Initial prompt seed notes (local RTF files)
+sourceInit/
+
+# Swift / Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Quarkus / Maven (cloud-sync Phase 3)
+cloud-sync/backend-quarkus/target/
+
+# Angular / Node (cloud-sync Phase 3)
+cloud-sync/frontend-angular/node_modules/
+cloud-sync/frontend-angular/dist/
+cloud-sync/frontend-angular/.angular/
+cloud-sync/frontend-angular/coverage/
+
+# Secrets & local env
+.env
+.env.*
+*.pem
+*.p12
