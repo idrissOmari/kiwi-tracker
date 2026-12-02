@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+if [ -x /usr/libexec/java_home ]; then
+  if JDK25="$(/usr/libexec/java_home -v 25 2>/dev/null)"; then
+    export JAVA_HOME="$JDK25"
+  elif JDK21="$(/usr/libexec/java_home -v 21 2>/dev/null)"; then
+    export JAVA_HOME="$JDK21"
+  fi
+fi
+
+exec mvn "$@"
