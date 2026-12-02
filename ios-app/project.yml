@@ -1,0 +1,29 @@
+name: PulseFindAR
+options:
+  bundleIdPrefix: com.kiwi.tracker
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+packages:
+  SpatialRadarCore:
+    path: Packages/SpatialRadarCore
+targets:
+  PulseFindAR:
+    type: application
+    platform: iOS
+    sources:
+      - path: PulseFindAR
+        excludes:
+          - Info.plist
+    info:
+      path: PulseFindAR/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kiwi.tracker.pulsefindar
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        TARGETED_DEVICE_FAMILY: "1"
+        INFOPLIST_FILE: PulseFindAR/Info.plist
+    dependencies:
+      - package: SpatialRadarCore
+        product: SpatialRadarCore
