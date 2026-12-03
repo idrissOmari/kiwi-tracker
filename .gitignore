@@ -18,6 +18,7 @@ xcuserdata/
 
 # Quarkus / Maven (cloud-sync Phase 3)
 cloud-sync/backend-quarkus/target/
+cloud-sync/backend-quarkus/data/
 
 # Angular / Node (cloud-sync Phase 3)
 cloud-sync/frontend-angular/node_modules/
