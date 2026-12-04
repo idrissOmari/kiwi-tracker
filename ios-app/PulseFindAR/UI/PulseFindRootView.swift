@@ -1,13 +1,36 @@
 import SpatialRadarCore
 import SwiftUI
 
-/// Main full-screen AR & hybrid radar screen.
+/// Root router organizing the 3-step experience:
+/// - Home (`TrackerHomeView`): 1. Appairer -> 2. Choisir -> 3. Cliquer sur "Localiser"
+/// - Active Camera Radar (`ActiveRadarLocalizationView`): ARKit camera + 3D guiding arrow
 public struct PulseFindRootView: View {
     @State private var viewModel = RadarSessionViewModel()
-    @State private var isShowingEnrollment = false
-    @State private var isShowingCoordinateSheet = false
 
     public init() {}
+
+    public var body: some View {
+        Group {
+            if viewModel.isLocatingActive {
+                ActiveRadarLocalizationView(viewModel: viewModel)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            } else {
+                TrackerHomeView(viewModel: viewModel)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: viewModel.isLocatingActive)
+    }
+}
+
+/// Step 3 Full-Screen AR Camera & 3D Arrow Localization View.
+public struct ActiveRadarLocalizationView: View {
+    @Bindable public var viewModel: RadarSessionViewModel
+    @State private var isShowingCoordinateSheet = false
+
+    public init(viewModel: RadarSessionViewModel) {
+        self.viewModel = viewModel
+    }
 
     public var body: some View {
         ZStack {
@@ -37,7 +60,10 @@ public struct PulseFindRootView: View {
             // 3. Optical HUD chrome
             VStack(spacing: 0) {
                 topStatusBar
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+
+                activeTrackerPill
                     .padding(.top, 10)
 
                 Spacer()
@@ -48,18 +74,11 @@ public struct PulseFindRootView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onAppear {
-            viewModel.startLiveTracking()
-        }
         .onDisappear {
             viewModel.stopAllSensors()
         }
-        .sheet(isPresented: $isShowingEnrollment) {
-            ProximityEnrollmentSheet(viewModel: viewModel)
-                .presentationDetents([.medium, .large])
-        }
         .sheet(isPresented: $isShowingCoordinateSheet) {
-            CoordinateImportSheet(viewModel: viewModel)
+            CoordinateImportSheet(viewModel: viewModel, tracker: viewModel.selectedTracker)
                 .presentationDetents([.medium])
         }
     }
@@ -67,17 +86,13 @@ public struct PulseFindRootView: View {
     private var topStatusBar: some View {
         HStack(spacing: 10) {
             Button {
-                isShowingEnrollment = true
+                viewModel.stopLocalizationAndReturnHome()
             } label: {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(viewModel.latestSmoothedRSSI != nil ? Color.green : Color.orange)
-                        .frame(width: 9, height: 9)
-                    Text(viewModel.enrolledFingerprint.label)
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.left")
+                        .font(.subheadline.weight(.bold))
+                    Text("Mes trackers")
                         .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.caption.weight(.bold))
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -96,7 +111,7 @@ public struct PulseFindRootView: View {
                     .background(.ultraThinMaterial, in: Circle())
                     .foregroundStyle(.white)
             }
-            .accessibilityLabel("Importer des coordonnées GPS")
+            .accessibilityLabel("Position GPS externe")
 
             Button {
                 viewModel.toggleSyntheticWalkDemo()
@@ -112,7 +127,7 @@ public struct PulseFindRootView: View {
                     )
                     .foregroundStyle(.white)
             }
-            .accessibilityLabel("Simuler une marche indoor")
+            .accessibilityLabel("Mode démonstration")
 
             Button {
                 viewModel.resetRadarSession()
@@ -125,6 +140,27 @@ public struct PulseFindRootView: View {
             }
             .accessibilityLabel("Réinitialiser la triangulation")
         }
+    }
+
+    private var activeTrackerPill: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(viewModel.latestSmoothedRSSI != nil ? Color.green : Color.orange)
+                .frame(width: 8, height: 8)
+            Image(systemName: viewModel.selectedTracker?.iconName ?? "tag.fill")
+                .font(.caption.weight(.semibold))
+            Text(
+                viewModel.isSimulationRunning
+                    ? "Démo : Marche simulée"
+                    : "Recherche : \(viewModel.selectedTracker?.label ?? "Tracker")"
+            )
+            .font(.caption.weight(.semibold))
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(Color.black.opacity(0.55), in: Capsule())
+        .foregroundStyle(.white)
     }
 
     @ViewBuilder

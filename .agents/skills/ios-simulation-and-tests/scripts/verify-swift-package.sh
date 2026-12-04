@@ -29,6 +29,6 @@ echo "🔨 Compilation Swift 6 Strict Concurrency ($PACKAGE_DIR)..."
 swift build --package-path "$PACKAGE_DIR"
 
 echo "🧪 Exécution de toutes les suites Swift Testing (Trilatération 3D, BLE & GPS Handoff)..."
-swift test --package-path "$PACKAGE_DIR" --parallel "${EXTRA_FLAGS[@]}"
+swift test --package-path "$PACKAGE_DIR" --parallel ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
 echo "✅ Package SpatialRadarCore intégralement validé."

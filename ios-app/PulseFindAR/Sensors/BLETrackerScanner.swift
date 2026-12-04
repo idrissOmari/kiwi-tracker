@@ -2,16 +2,22 @@ import CoreBluetooth
 import Foundation
 import SpatialRadarCore
 
+public struct TrackedBLESample: Sendable, Equatable {
+    public let sample: RSSISample
+    public let updatedFingerprint: TrackerFingerprint
+}
+
 /// Hardware BLE scanner running on a dedicated serial queue and publishing `AsyncStream` events.
 public final class BLETrackerScanner: NSObject, @unchecked Sendable {
     private let bleQueue = DispatchQueue(label: "com.kiwi.tracker.ble.scanner", qos: .userInitiated)
     private var centralManager: CBCentralManager?
 
     private var sessionMatcher: SessionTrackerMatcher?
-    private var sampleContinuation: AsyncStream<RSSISample>.Continuation?
+    private var sampleContinuation: AsyncStream<TrackedBLESample>.Continuation?
 
     private var enrollmentEvaluator: ProximityEnrollmentEvaluator?
     private var enrollmentLabel: String = "UGREEN FineTrack"
+    private var enrollmentIconName: String = "tag.fill"
     private var enrollmentContinuation: AsyncStream<ProximityEnrollmentStatus>.Continuation?
 
     public override init() {
@@ -22,8 +28,11 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Streams filtered `RSSISample` values for the enrolled tracker, surviving BLE MAC address rotations.
-    public func sampleStream(matching fingerprint: TrackerFingerprint) -> AsyncStream<RSSISample> {
+    /// Streams filtered `RSSISample` values for the selected tracker while ignoring other paired trackers.
+    public func sampleStream(
+        matching fingerprint: TrackerFingerprint,
+        excludedPeripheralIDs: Set<UUID> = []
+    ) -> AsyncStream<TrackedBLESample> {
         AsyncStream(bufferingPolicy: .bufferingNewest(32)) { continuation in
             bleQueue.async { [weak self] in
                 guard let self else {
@@ -35,7 +44,10 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
                 self.enrollmentEvaluator = nil
 
                 self.sampleContinuation?.finish()
-                self.sessionMatcher = SessionTrackerMatcher(fingerprint: fingerprint)
+                self.sessionMatcher = SessionTrackerMatcher(
+                    fingerprint: fingerprint,
+                    excludedPeripheralIDs: excludedPeripheralIDs
+                )
                 self.sampleContinuation = continuation
                 self.startScanningIfPoweredOn()
             }
@@ -51,8 +63,12 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Streams immediate-proximity calibration progress (> -45 dBm, >= 5 samples, >= 10 dBm isolation).
-    public func enrollmentStream(trackerLabel: String) -> AsyncStream<ProximityEnrollmentStatus> {
+    /// Streams immediate-proximity pairing progress (> -48 dBm on real iPhone cases, >= 5 samples, >= 10 dBm isolation).
+    public func enrollmentStream(
+        trackerLabel: String,
+        iconName: String,
+        excludedPeripheralIDs: Set<UUID> = []
+    ) -> AsyncStream<ProximityEnrollmentStatus> {
         AsyncStream(bufferingPolicy: .bufferingNewest(16)) { continuation in
             bleQueue.async { [weak self] in
                 guard let self else {
@@ -65,7 +81,14 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
 
                 self.enrollmentContinuation?.finish()
                 self.enrollmentLabel = trackerLabel
-                self.enrollmentEvaluator = ProximityEnrollmentEvaluator()
+                self.enrollmentIconName = iconName
+                self.enrollmentEvaluator = ProximityEnrollmentEvaluator(
+                    minimumProximityRSSI: -48.0,
+                    requiredSampleCount: 5,
+                    windowDurationSeconds: 2.5,
+                    isolationMarginDBm: 10.0,
+                    excludedPeripheralIDs: excludedPeripheralIDs
+                )
                 self.enrollmentContinuation = continuation
                 self.startScanningIfPoweredOn()
             }
@@ -147,7 +170,11 @@ extension BLETrackerScanner: CBCentralManagerDelegate {
         )
 
         if var evaluator = enrollmentEvaluator, let continuation = enrollmentContinuation {
-            let status = evaluator.ingest(packet, trackerLabel: enrollmentLabel)
+            let status = evaluator.ingest(
+                packet,
+                trackerLabel: enrollmentLabel,
+                iconName: enrollmentIconName
+            )
             enrollmentEvaluator = evaluator
             continuation.yield(status)
             if case .enrolled = status {
@@ -163,7 +190,12 @@ extension BLETrackerScanner: CBCentralManagerDelegate {
             let sample = matcher.accept(packet)
             sessionMatcher = matcher
             if let sample {
-                continuation.yield(sample)
+                continuation.yield(
+                    TrackedBLESample(
+                        sample: sample,
+                        updatedFingerprint: matcher.fingerprint
+                    )
+                )
             }
         }
     }

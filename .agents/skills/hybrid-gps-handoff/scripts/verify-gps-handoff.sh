@@ -26,6 +26,6 @@ if [ "$(xcode-select -p 2>/dev/null || true)" = "/Library/Developer/CommandLineT
 fi
 
 echo "🧭 Exécution des tests unitaires GPS Azimuth, parseur Plans & Handoff BLE..."
-swift test --package-path "$PACKAGE_DIR" --filter HybridHandoffTests "${EXTRA_FLAGS[@]}"
+swift test --package-path "$PACKAGE_DIR" --filter HybridHandoffTests ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
 echo "✅ Calculs d'azimut et machine à états TrackingMode validés."

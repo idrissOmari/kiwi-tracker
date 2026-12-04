@@ -26,6 +26,6 @@ if [ "$(xcode-select -p 2>/dev/null || true)" = "/Library/Developer/CommandLineT
 fi
 
 echo "🔍 Compilation et exécution des simulations Monte-Carlo (Swift 6)..."
-swift test --package-path "$PACKAGE_DIR" --filter TrilaterationEngineTests "${EXTRA_FLAGS[@]}"
+swift test --package-path "$PACKAGE_DIR" --filter TrilaterationEngineTests ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
 echo "✅ Convergence du filtre particulaire validée."

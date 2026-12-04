@@ -2,6 +2,21 @@ import SpatialRadarCore
 import SwiftUI
 import UIKit
 
+public struct TrackerPresetOption: Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let iconName: String
+
+    public static let defaults: [TrackerPresetOption] = [
+        TrackerPresetOption(id: "keys", label: "Mes Clés", iconName: "key.fill"),
+        TrackerPresetOption(id: "bag", label: "Sac à dos", iconName: "backpack.fill"),
+        TrackerPresetOption(id: "wallet", label: "Portefeuille", iconName: "creditcard.fill"),
+        TrackerPresetOption(id: "luggage", label: "Valise", iconName: "suitcase.fill"),
+        TrackerPresetOption(id: "bike", label: "Vélo", iconName: "bicycle"),
+        TrackerPresetOption(id: "car", label: "Voiture", iconName: "car.fill")
+    ]
+}
+
 /// Orbital Calibration Walk ring displayed while walked span < 1.5 m or spatial confidence < 0.45.
 public struct CalibrationWalkRingView: View {
     public let walkedMeters: Float
@@ -63,9 +78,9 @@ public struct CalibrationWalkRingView: View {
 
     private var signalCaption: String {
         guard let rssi = smoothedRSSI else {
-            return "En attente d'une trame Bluetooth à portée..."
+            return "Recherche du signal Bluetooth du tracker..."
         }
-        return String(format: "Signal radio capté (%.0f dBm) — déplacez-vous en arc", rssi)
+        return String(format: "Signal capté (%.0f dBm) — avancez d'encore quelques pas", rssi)
     }
 }
 
@@ -87,13 +102,13 @@ public struct GPSMacroCompassOverlay: View {
                 .font(.system(size: 48, weight: .bold, design: .rounded).monospacedDigit())
                 .foregroundStyle(.white)
 
-            Text("Approchez-vous de la zone GPS : bascule Bluetooth automatique dès réception du signal (> -85 dBm).")
+            Text("Approchez-vous de la zone GPS : bascule automatique vers la flèche 3D dès réception du Bluetooth (> -85 dBm).")
                 .font(.subheadline)
                 .foregroundStyle(Color.white.opacity(0.76))
                 .multilineTextAlignment(.center)
 
             Button(action: onImportTap) {
-                Label("Mettre à jour la position depuis Plans", systemImage: "map")
+                Label("Modifier la position Plans / Localiser", systemImage: "map")
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
@@ -113,11 +128,13 @@ public struct GPSMacroCompassOverlay: View {
     }
 }
 
-/// Immediate-proximity calibration sheet (> -45 dBm, >= 5 samples, >= 10 dBm isolation).
+/// Guided pairing wizard supporting sequential multi-tracker enrollment.
 public struct ProximityEnrollmentSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable public var viewModel: RadarSessionViewModel
-    @State private var labelInput: String = ""
+    @State private var labelInput: String = "Mes Clés"
+    @State private var selectedIcon: String = "key.fill"
+    @State private var isScanningStarted: Bool = false
 
     public init(viewModel: RadarSessionViewModel) {
         self.viewModel = viewModel
@@ -125,30 +142,74 @@ public struct ProximityEnrollmentSheet: View {
 
     public var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 22) {
-                Text("Collez votre tracker UGREEN contre le haut de l'iPhone (< 10 cm) pour isoler sa signature Apple Find My (0x004C).")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    // Step 1: Name & Icon
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("1. Nommez ce tracker")
+                            .font(.headline)
 
-                TextField("Nom du tracker (ex. Clés Appartement)", text: $labelInput)
-                    .textFieldStyle(.roundedBorder)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(TrackerPresetOption.defaults) { preset in
+                                    let active = selectedIcon == preset.iconName && labelInput == preset.label
+                                    Button {
+                                        labelInput = preset.label
+                                        selectedIcon = preset.iconName
+                                        restartScanIfActive()
+                                    } label: {
+                                        Label(preset.label, systemImage: preset.iconName)
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .background(
+                                                active
+                                                    ? Color(red: 0.22, green: 0.74, blue: 0.97)
+                                                    : Color(uiColor: .secondarySystemBackground),
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(active ? .black : .primary)
+                                    }
+                                }
+                            }
+                        }
 
-                statusCard
+                        TextField("Nom personnalisé (ex. Clés Garage)", text: $labelInput)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                restartScanIfActive()
+                            }
+                    }
 
-                Spacer()
+                    Divider()
 
-                Button {
-                    viewModel.startProximityEnrollment(label: labelInput)
-                } label: {
-                    Text("Relancer la détection de proximité")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
+                    // Step 2: Physical pairing by immediate proximity
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("2. Approchez le tracker de l'iPhone")
+                            .font(.headline)
+
+                        Text("Posez le tracker UGREEN contre le haut de votre iPhone (< 10 cm) et éloignez vos autres trackers déjà enregistrés à plus de 50 cm.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+
+                        if !isScanningStarted {
+                            Button {
+                                beginPairingScan()
+                            } label: {
+                                Label("Démarrer la détection Bluetooth", systemImage: "dot.radiowaves.left.and.right")
+                                    .font(.headline)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 15)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        } else {
+                            livePairingStatusCard
+                        }
+                    }
                 }
-                .buttonStyle(.borderedProminent)
+                .padding(24)
             }
-            .padding(24)
-            .navigationTitle("Calibrer un tracker")
+            .navigationTitle("Appairer un tracker")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -159,69 +220,239 @@ public struct ProximityEnrollmentSheet: View {
                 }
             }
             .onAppear {
-                labelInput = viewModel.enrolledFingerprint.label
-                viewModel.startProximityEnrollment(label: labelInput)
-            }
-            .onChange(of: viewModel.enrollmentStatus) { _, newValue in
-                if case .enrolled = newValue {
-                    dismiss()
-                }
+                suggestNextDefaultPreset()
             }
         }
     }
 
     @ViewBuilder
-    private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private var livePairingStatusCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
             switch viewModel.enrollmentStatus {
             case let .waitingForCloseProximity(strongestRSSI):
-                Label("Approchez davantage le tracker (> -45 dBm requis)", systemImage: "wave.3.right")
+                Label("En attente d'un signal très proche (> -48 dBm)", systemImage: "wave.3.right")
                     .font(.subheadline.weight(.semibold))
-                if let rssi = strongestRSSI {
-                    Text(String(format: "Émetteur le plus proche : %.0f dBm", rssi))
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            case let .collecting(_, count, required, averageRSSI):
-                Label("Verrouillage de l'empreinte radio (\(count)/\(required))", systemImage: "checkmark.shield")
-                    .font(.subheadline.weight(.semibold))
-                ProgressView(value: Double(count), total: Double(required))
-                Text(String(format: "Puissance mesurée : %.0f dBm", averageRSSI))
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            case .ambiguousMultipleStrongEmitters:
-                Label("Plusieurs émetteurs BLE très proches détectés", systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .font(.subheadline.weight(.semibold))
-                Text("Éloignez momentanément les autres accessoires Bluetooth de plus de 50 cm.")
+
+                rssiMeterBar(rssi: strongestRSSI)
+
+                Text("Collez le tracker tout près du module caméra au dos de l'iPhone.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-            case let .enrolled(fingerprint):
-                Label("Tracker « \(fingerprint.label) » verrouillé", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
+
+            case let .collecting(_, count, required, averageRSSI):
+                Label("Tracker détecté — verrouillage (\(count)/\(required))", systemImage: "checkmark.shield")
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color(red: 0.22, green: 0.74, blue: 0.97))
+
+                ProgressView(value: Double(count), total: Double(required))
+                rssiMeterBar(rssi: averageRSSI)
+
+            case let .alreadyPaired(peripheralID):
+                let existingName = viewModel.pairedTrackerName(matching: peripheralID) ?? "déjà enregistré"
+                Label("Ce tracker (« \(existingName) ») est déjà appairé", systemImage: "info.circle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.subheadline.weight(.semibold))
+                Text("Éloignez « \(existingName) » à plus d'un mètre et approchez le nouveau tracker UGREEN que vous souhaitez ajouter.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+            case .ambiguousMultipleStrongEmitters:
+                Label("Plusieurs trackers collés à l'iPhone", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.subheadline.weight(.semibold))
+                Text("Ne gardez qu'un seul tracker contre l'iPhone pendant l'appairage (éloignez les autres de 50 cm).")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+            case let .enrolled(fingerprint):
+                VStack(alignment: .leading, spacing: 14) {
+                    Label("« \(fingerprint.label) » est appairé !", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.headline)
+
+                    Text("Il a été ajouté à votre liste et sélectionné.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text("Terminé — aller vers Mes Trackers")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+
+                    Button {
+                        suggestNextDefaultPreset()
+                        beginPairingScan()
+                    } label: {
+                        Label("Appairer un autre tracker tout de suite", systemImage: "plus.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.bordered)
+                }
             }
         }
-        .padding(16)
+        .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func rssiMeterBar(rssi: Double?) -> some View {
+        let normalized: Double = {
+            guard let rssi else { return 0.05 }
+            // Map [-95 dBm ... -35 dBm] -> [0.05 ... 1.0]
+            return min(max((rssi + 95.0) / 60.0, 0.05), 1.0)
+        }()
+        let isStrong = (rssi ?? -100) > -48.0
+
+        return VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.12))
+                    Capsule()
+                        .fill(isStrong ? Color.green : Color.orange)
+                        .frame(width: geo.size.width * normalized)
+                        .animation(.easeOut(duration: 0.2), value: normalized)
+                }
+            }
+            .frame(height: 10)
+
+            Text(
+                rssi != nil
+                    ? String(format: "Force du signal le plus proche : %.0f dBm", rssi!)
+                    : "Aucun signal Bluetooth proche détecté pour l'instant"
+            )
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func suggestNextDefaultPreset() {
+        let existingLabels = Set(viewModel.trackers.map(\.label))
+        if let unused = TrackerPresetOption.defaults.first(where: { !existingLabels.contains($0.label) }) {
+            labelInput = unused.label
+            selectedIcon = unused.iconName
+        } else {
+            labelInput = "Tracker UGREEN #\(viewModel.trackers.count + 1)"
+            selectedIcon = "tag.fill"
+        }
+    }
+
+    private func beginPairingScan() {
+        isScanningStarted = true
+        viewModel.startProximityEnrollment(label: labelInput, iconName: selectedIcon)
+    }
+
+    private func restartScanIfActive() {
+        guard isScanningStarted else { return }
+        if case .enrolled = viewModel.enrollmentStatus { return }
+        viewModel.startProximityEnrollment(label: labelInput, iconName: selectedIcon)
     }
 }
 
-/// Sheet for importing last known GPS coordinates shared from Apple Find My / Apple Maps.
+/// Sheet allowing renaming or changing the icon of an already paired tracker.
+public struct TrackerRenameSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable public var viewModel: RadarSessionViewModel
+    public let tracker: TrackerFingerprint
+    @State private var editedLabel: String = ""
+    @State private var editedIcon: String = "tag.fill"
+
+    private let availableIcons = [
+        "key.fill", "backpack.fill", "creditcard.fill",
+        "suitcase.fill", "bicycle", "car.fill",
+        "Briefcase.fill".lowercased(), "tag.fill"
+    ]
+
+    public init(viewModel: RadarSessionViewModel, tracker: TrackerFingerprint) {
+        self.viewModel = viewModel
+        self.tracker = tracker
+    }
+
+    public var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 20) {
+                TextField("Nom du tracker", text: $editedLabel)
+                    .textFieldStyle(.roundedBorder)
+
+                Text("Icône")
+                    .font(.subheadline.weight(.semibold))
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 12) {
+                    ForEach(availableIcons, id: \.self) { icon in
+                        Button {
+                            editedIcon = icon
+                        } label: {
+                            Image(systemName: icon)
+                                .font(.title2)
+                                .frame(width: 54, height: 54)
+                                .background(
+                                    editedIcon == icon
+                                        ? Color(red: 0.22, green: 0.74, blue: 0.97)
+                                        : Color(uiColor: .secondarySystemBackground),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                )
+                                .foregroundStyle(editedIcon == icon ? .black : .primary)
+                        }
+                    }
+                }
+
+                Spacer()
+
+                Button {
+                    viewModel.renameTracker(tracker.id, newLabel: editedLabel, newIconName: editedIcon)
+                    dismiss()
+                } label: {
+                    Text("Enregistrer")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(24)
+            .navigationTitle("Modifier le tracker")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Annuler") { dismiss() }
+                }
+            }
+            .onAppear {
+                editedLabel = tracker.label
+                editedIcon = tracker.iconName
+            }
+        }
+    }
+}
+
+/// Sheet for importing last known GPS coordinates shared from Apple Find My / Apple Maps for a specific tracker.
 public struct CoordinateImportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable public var viewModel: RadarSessionViewModel
+    public let tracker: TrackerFingerprint?
     @State private var rawCoordinateInput: String = ""
 
-    public init(viewModel: RadarSessionViewModel) {
+    public init(viewModel: RadarSessionViewModel, tracker: TrackerFingerprint? = nil) {
         self.viewModel = viewModel
+        self.tracker = tracker
+    }
+
+    private var targetTracker: TrackerFingerprint? {
+        tracker ?? viewModel.selectedTracker
     }
 
     public var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 18) {
-                Text("Dans Localiser, touchez « Itinéraire » vers Plans puis partagez ou copiez le lien ici pour activer le guidage boussole longue distance (> 25 m).")
+                Text("Dans Localiser, touchez « Itinéraire » vers Plans puis collez le lien ici pour guider la boussole vers « \(targetTracker?.label ?? "ce tracker") » à plus de 25 m.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
@@ -240,9 +471,9 @@ public struct CoordinateImportSheet: View {
                     }
                     .buttonStyle(.bordered)
 
-                    if viewModel.targetCoordinate != nil {
+                    if targetTracker?.targetCoordinate != nil {
                         Button(role: .destructive) {
-                            viewModel.clearImportedCoordinate()
+                            viewModel.clearImportedCoordinate(for: targetTracker?.id)
                             dismiss()
                         } label: {
                             Label("Effacer", systemImage: "trash")
@@ -261,11 +492,11 @@ public struct CoordinateImportSheet: View {
                 Spacer()
 
                 Button {
-                    if viewModel.importSharedCoordinate(rawCoordinateInput) {
+                    if viewModel.importSharedCoordinate(rawCoordinateInput, for: targetTracker?.id) {
                         dismiss()
                     }
                 } label: {
-                    Text("Activer le guidage GPS")
+                    Text("Enregistrer la position GPS")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
