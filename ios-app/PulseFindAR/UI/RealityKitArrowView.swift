@@ -8,6 +8,23 @@ import simd
 /// Strictly respects the Calibration Walk guard-rail: hidden whenever `guidanceState` is not `.tracking`.
 @MainActor
 public struct RealityKitArrowView: UIViewRepresentable {
+    private enum ArrowGeometry {
+        /// Placed 45 cm in front of the camera lens, slightly below center as in Apple Find My.
+        static let cameraRelativeOffset = simd_float3(0, -0.08, -0.45)
+        static let forwardGazeAxis = simd_float3(0, 0, -1)
+        static let minimumDirectionLength: Float = 0.001
+        static let rotationSmoothingFactor: Float = 0.20
+        static let metallicRoughness: Float = 0.22
+
+        static let shaftSize = simd_float3(0.018, 0.018, 0.11)
+        static let shaftCornerRadius: Float = 0.006
+        static let shaftPosition = simd_float3(0, 0, 0.025)
+
+        static let tipSize = simd_float3(0.048, 0.022, 0.052)
+        static let tipCornerRadius: Float = 0.008
+        static let tipPosition = simd_float3(0, 0, -0.055)
+    }
+
     public let session: ARSession
     public let guidanceState: RadarGuidanceState
     public let isCloseRangeEmerald: Bool
@@ -33,12 +50,11 @@ public struct RealityKitArrowView: UIViewRepresentable {
 
         let cameraAnchor = AnchorEntity(.camera)
         let arrowRig = context.coordinator.buildArrowEntity()
-        // Placed 45 cm in front of the camera lens, slightly below center as in Apple Find My
-        arrowRig.position = simd_float3(0, -0.08, -0.45)
+        arrowRig.position = ArrowGeometry.cameraRelativeOffset
         arrowRig.isEnabled = false
+
         cameraAnchor.addChild(arrowRig)
         arView.scene.addAnchor(cameraAnchor)
-
         context.coordinator.arrowRig = arrowRig
         return arView
     }
@@ -49,6 +65,8 @@ public struct RealityKitArrowView: UIViewRepresentable {
             isCloseRangeEmerald: isCloseRangeEmerald
         )
     }
+
+    // MARK: - Coordinator
 
     @MainActor
     public final class Coordinator {
@@ -61,25 +79,23 @@ public struct RealityKitArrowView: UIViewRepresentable {
             let root = Entity()
             let initialMaterial = makeMetallicMaterial(isEmerald: false)
 
-            // Arrow oriented along forward camera gaze (0, 0, -1)
             let shaftMesh = MeshResource.generateBox(
-                width: 0.018,
-                height: 0.018,
-                depth: 0.11,
-                cornerRadius: 0.006
+                width: ArrowGeometry.shaftSize.x,
+                height: ArrowGeometry.shaftSize.y,
+                depth: ArrowGeometry.shaftSize.z,
+                cornerRadius: ArrowGeometry.shaftCornerRadius
             )
             let shaft = ModelEntity(mesh: shaftMesh, materials: [initialMaterial])
-            shaft.position = simd_float3(0, 0, 0.025)
+            shaft.position = ArrowGeometry.shaftPosition
 
-            // Tip pyramid/box tapered forward at -Z
-            let headMesh = MeshResource.generateBox(
-                width: 0.048,
-                height: 0.022,
-                depth: 0.052,
-                cornerRadius: 0.008
+            let tipMesh = MeshResource.generateBox(
+                width: ArrowGeometry.tipSize.x,
+                height: ArrowGeometry.tipSize.y,
+                depth: ArrowGeometry.tipSize.z,
+                cornerRadius: ArrowGeometry.tipCornerRadius
             )
-            let tip = ModelEntity(mesh: headMesh, materials: [initialMaterial])
-            tip.position = simd_float3(0, 0, -0.055)
+            let tip = ModelEntity(mesh: tipMesh, materials: [initialMaterial])
+            tip.position = ArrowGeometry.tipPosition
 
             root.addChild(shaft)
             root.addChild(tip)
@@ -91,33 +107,41 @@ public struct RealityKitArrowView: UIViewRepresentable {
         func updateArrow(guidanceState: RadarGuidanceState, isCloseRangeEmerald: Bool) {
             guard let arrowRig else { return }
 
-            // Guard-rail: NEVER render a directional 3D arrow outside `.tracking`
+            // Guard-rail: never render a directional 3D arrow outside `.tracking`
             guard case let .tracking(directionInCameraSpace, _, _, _) = guidanceState else {
                 arrowRig.isEnabled = false
                 return
             }
 
             arrowRig.isEnabled = true
+            updateMaterialIfNeeded(isCloseRangeEmerald: isCloseRangeEmerald)
 
-            if lastEmeraldState != isCloseRangeEmerald {
-                lastEmeraldState = isCloseRangeEmerald
-                let material = makeMetallicMaterial(isEmerald: isCloseRangeEmerald)
-                shaftModel?.model?.materials = [material]
-                tipModel?.model?.materials = [material]
-            }
-
-            let safeDirection = simd_length(directionInCameraSpace) > 0.001
+            let normalizedDirection = simd_length(directionInCameraSpace) > ArrowGeometry.minimumDirectionLength
                 ? simd_normalize(directionInCameraSpace)
-                : simd_float3(0, 0, -1)
-            let targetRotation = simd_quatf(from: simd_float3(0, 0, -1), to: safeDirection)
-            arrowRig.transform.rotation = simd_slerp(arrowRig.transform.rotation, targetRotation, 0.20)
+                : ArrowGeometry.forwardGazeAxis
+            let targetRotation = simd_quatf(from: ArrowGeometry.forwardGazeAxis, to: normalizedDirection)
+            arrowRig.transform.rotation = simd_slerp(
+                arrowRig.transform.rotation,
+                targetRotation,
+                ArrowGeometry.rotationSmoothingFactor
+            )
+        }
+
+        private func updateMaterialIfNeeded(isCloseRangeEmerald: Bool) {
+            guard lastEmeraldState != isCloseRangeEmerald else { return }
+            lastEmeraldState = isCloseRangeEmerald
+            let material = makeMetallicMaterial(isEmerald: isCloseRangeEmerald)
+            shaftModel?.model?.materials = [material]
+            tipModel?.model?.materials = [material]
         }
 
         private func makeMetallicMaterial(isEmerald: Bool) -> SimpleMaterial {
-            let color: UIColor = isEmerald
-                ? UIColor(red: 0.06, green: 0.73, blue: 0.51, alpha: 1.0) // #10B981 Emerald
-                : UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0) // #38BDF8 Ion Cyan
-            return SimpleMaterial(color: color, roughness: 0.22, isMetallic: true)
+            let baseColor = isEmerald ? PulseFindTheme.emeraldUIColor : PulseFindTheme.ionCyanUIColor
+            return SimpleMaterial(
+                color: baseColor,
+                roughness: .float(ArrowGeometry.metallicRoughness),
+                isMetallic: true
+            )
         }
     }
 }

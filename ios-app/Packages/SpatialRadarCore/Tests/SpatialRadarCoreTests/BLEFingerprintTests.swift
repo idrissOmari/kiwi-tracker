@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import SpatialRadarCore
 
-@Suite("BLE Find My Manufacturer Parser, Proximity Enrollment, Multi-Tracker Catalog & MAC Rotation")
+@Suite("BLE Find My Manufacturer Parser, Strict Proximity Enrollment, Multi-Tracker Isolation & MAC Rotation")
 struct BLEFingerprintTests {
 
     private let appleOfflineFindingPayload = Data([0x4C, 0x00, 0x12, 0x19, 0x10, 0xAA, 0xBB, 0xCC])
@@ -18,120 +18,120 @@ struct BLEFingerprintTests {
         #expect(decoded?.isAppleFindMyCompatible == true)
     }
 
-    @Test("ProximityEnrollmentEvaluator locks tracker at > -45 dBm with >= 10 dBm isolation")
-    func enrollsTrackerWithImmediateProximityAndIsolation() {
+    @Test("Reduced sensitivity drops distant signals (< -50 dBm) and exposes live identifier on close candidate")
+    func ignoresDistantSignalsAndExposesCloseCandidateIdentifier() {
         var evaluator = ProximityEnrollmentEvaluator()
-        let ugreenID = UUID()
-        let distantHeadphonesID = UUID()
+        let mediumRangeDeviceID = UUID()
+        let closeTrackerID = UUID()
 
-        var lastStatus: ProximityEnrollmentStatus = .waitingForCloseProximity(strongestRSSI: nil)
-
-        for index in 0..<5 {
-            let t = Double(index) * 0.35
-            _ = evaluator.ingest(
-                BLEAdvertisementPacket(
-                    peripheralID: distantHeadphonesID,
-                    manufacturerData: Data([0x4C, 0x00, 0x07, 0x19]),
-                    rssi: -62.0,
-                    timestamp: t
-                )
+        // -56 dBm is weaker than strictDetectionCutoffRSSI (-50 dBm) -> completely ignored
+        let distantStatus = evaluator.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: mediumRangeDeviceID,
+                manufacturerData: appleOfflineFindingPayload,
+                rssi: -56.0,
+                timestamp: 1.0
             )
-            lastStatus = evaluator.ingest(
-                BLEAdvertisementPacket(
-                    peripheralID: ugreenID,
-                    manufacturerData: appleOfflineFindingPayload,
-                    serviceUUIDs: ["FD44"],
-                    rssi: -34.0,
-                    timestamp: t + 0.05
-                ),
-                trackerLabel: "Clés Maison UGREEN",
-                iconName: "key.fill"
-            )
-        }
+        )
+        #expect(distantStatus == .waitingForCloseProximity(closestCandidate: nil))
 
-        guard case let .enrolled(fingerprint) = lastStatus else {
-            Issue.record("Expected .enrolled after 5 close samples, got \(lastStatus)")
+        // -35 dBm (> -42 dBm) -> immediately identified with shortID & UUID on sample 1/5
+        let closeStatus = evaluator.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: closeTrackerID,
+                manufacturerData: appleOfflineFindingPayload,
+                serviceUUIDs: ["FD44"],
+                rssi: -35.0,
+                timestamp: 1.2
+            ),
+            trackerLabel: "Clés Maison UGREEN",
+            iconName: "key.fill"
+        )
+
+        guard case let .collecting(candidate) = closeStatus else {
+            Issue.record("Expected .collecting with candidate info, got \(closeStatus)")
             return
         }
-
-        #expect(fingerprint.label == "Clés Maison UGREEN")
-        #expect(fingerprint.iconName == "key.fill")
-        #expect(fingerprint.companyID == 0x004C)
-        #expect(fingerprint.payloadType == 0x12)
-        #expect(fingerprint.lastPayloadFingerprintHex == "10AABBCC")
-        #expect(fingerprint.activeSessionPeripheralID == ugreenID)
+        #expect(candidate.peripheralID == closeTrackerID)
+        #expect(candidate.shortID == BLEManufacturerParser.formatShortHardwareID(closeTrackerID))
+        #expect(candidate.companyIDHex == "0x004C")
+        #expect(candidate.sampleCount == 1)
     }
 
-    @Test("ProximityEnrollmentEvaluator flags already-paired tracker and enrolls a second distinct tracker")
-    func preventsDuplicatePairingAndEnrollsMultipleTrackers() {
-        let keysID = UUID()
-        let bagID = UUID()
+    @Test("Completely ignores signals from already-paired trackers even when sitting right next to the phone")
+    func completelyIgnoresAlreadyPairedTrackerSignalsDuringSecondEnrollment() {
+        let pairedKeysID = UUID()
+        let newBagID = UUID()
 
         var catalog = TrackerCatalog()
         let keysTracker = TrackerFingerprint(
             label: "Mes Clés",
             iconName: "key.fill",
             lastPayloadFingerprintHex: "10AABBCC",
-            activeSessionPeripheralID: keysID
+            activeSessionPeripheralID: pairedKeysID
         )
         catalog.addOrUpdate(keysTracker)
 
         var evaluator = ProximityEnrollmentEvaluator(
-            excludedPeripheralIDs: catalog.excludedPeripheralIDs()
+            excludedPeripheralIDs: catalog.excludedPeripheralIDs(),
+            excludedPayloadHexes: catalog.excludedPayloadHexes()
         )
 
-        // User accidentally holds the already-paired Keys tracker against the phone
-        let duplicateStatus = evaluator.ingest(
-            BLEAdvertisementPacket(
-                peripheralID: keysID,
-                manufacturerData: appleOfflineFindingPayload,
-                rssi: -33.0,
-                timestamp: 1.0
-            ),
-            trackerLabel: "Sac à dos"
-        )
-        #expect(duplicateStatus == .alreadyPaired(peripheralID: keysID))
-
-        // User moves Keys away (> 50 cm, -65 dBm) and brings the new Bag tracker close (-35 dBm)
-        evaluator.reset()
-        var bagStatus: ProximityEnrollmentStatus = .waitingForCloseProximity(strongestRSSI: nil)
+        // Paired Keys tracker is right next to the phone at -32 dBm at the exact same time as new Bag tracker (-36 dBm)!
+        // Keys signals MUST be completely ignored (neither leader nor runner-up ambiguity!)
+        var lastStatus: ProximityEnrollmentStatus = .waitingForCloseProximity(closestCandidate: nil)
         for i in 0..<5 {
-            let t = 5.0 + Double(i) * 0.3
-            _ = evaluator.ingest(
-                BLEAdvertisementPacket(peripheralID: keysID, manufacturerData: appleOfflineFindingPayload, rssi: -65.0, timestamp: t)
+            let t = Double(i) * 0.3
+            let ignoredStatus = evaluator.ingest(
+                BLEAdvertisementPacket(
+                    peripheralID: pairedKeysID,
+                    manufacturerData: appleOfflineFindingPayload,
+                    rssi: -32.0,
+                    timestamp: t
+                ),
+                trackerLabel: "Sac à dos"
             )
-            bagStatus = evaluator.ingest(
-                BLEAdvertisementPacket(peripheralID: bagID, manufacturerData: secondTrackerPayload, rssi: -35.0, timestamp: t + 0.05),
+            if i == 0 {
+                #expect(ignoredStatus == .waitingForCloseProximity(closestCandidate: nil))
+            }
+
+            lastStatus = evaluator.ingest(
+                BLEAdvertisementPacket(
+                    peripheralID: newBagID,
+                    manufacturerData: secondTrackerPayload,
+                    serviceUUIDs: ["FD44"],
+                    rssi: -36.0,
+                    timestamp: t + 0.05
+                ),
                 trackerLabel: "Sac à dos",
                 iconName: "backpack.fill"
             )
         }
 
-        guard case let .enrolled(bagTracker) = bagStatus else {
-            Issue.record("Expected second tracker to enroll, got \(bagStatus)")
+        guard case let .enrolled(bagTracker) = lastStatus else {
+            Issue.record("Expected second tracker to enroll cleanly while ignoring paired tracker #1, got \(lastStatus)")
             return
         }
-        catalog.addOrUpdate(bagTracker)
 
-        #expect(catalog.trackers.count == 2)
-        #expect(catalog.selectedTracker?.id == bagTracker.id)
-
-        // User switches selection back to "Mes Clés" before tapping Localiser
-        catalog.select(trackerID: keysTracker.id)
-        #expect(catalog.selectedTracker?.label == "Mes Clés")
-        #expect(catalog.excludedPeripheralIDs(except: keysTracker.id) == [bagID])
+        #expect(bagTracker.activeSessionPeripheralID == newBagID)
+        #expect(bagTracker.shortHardwareID == BLEManufacturerParser.formatShortHardwareID(newBagID))
+        #expect(bagTracker.enrolledRSSIAtPairing == -36.0)
     }
 
-    @Test("ProximityEnrollmentEvaluator flags ambiguity when two emitters are simultaneously > -45 dBm")
-    func rejectsAmbiguousDualCloseEmitters() {
+    @Test("Flags ambiguity with both identifiers when two UNPAIRED trackers are simultaneously > -42 dBm")
+    func rejectsAmbiguousDualUnpairedCloseEmitters() {
         var evaluator = ProximityEnrollmentEvaluator()
         let idA = UUID()
         let idB = UUID()
 
-        _ = evaluator.ingest(BLEAdvertisementPacket(peripheralID: idA, manufacturerData: appleOfflineFindingPayload, rssi: -36.0, timestamp: 1.0))
-        let status = evaluator.ingest(BLEAdvertisementPacket(peripheralID: idB, manufacturerData: secondTrackerPayload, rssi: -39.0, timestamp: 1.1))
+        _ = evaluator.ingest(BLEAdvertisementPacket(peripheralID: idA, manufacturerData: appleOfflineFindingPayload, rssi: -34.0, timestamp: 1.0))
+        let status = evaluator.ingest(BLEAdvertisementPacket(peripheralID: idB, manufacturerData: secondTrackerPayload, rssi: -37.0, timestamp: 1.1))
 
-        #expect(status == .ambiguousMultipleStrongEmitters)
+        guard case let .ambiguousMultipleStrongEmitters(candidates) = status else {
+            Issue.record("Expected .ambiguousMultipleStrongEmitters, got \(status)")
+            return
+        }
+        #expect(candidates.count == 2)
     }
 
     @Test("SessionTrackerMatcher survives BLE MAC rotation while ignoring other paired trackers")
@@ -154,10 +154,10 @@ struct BLEFingerprintTests {
 
         var matcher = SessionTrackerMatcher(
             fingerprint: fingerprint,
-            excludedPeripheralIDs: [otherPairedBagUUID]
+            excludedPeripheralIDs: [otherPairedBagUUID],
+            excludedPayloadHexes: ["10DEADFF"]
         )
 
-        // Works even if user taps "Localiser" 300 seconds after pairing!
         let sampleAfterLongPause = matcher.accept(
             BLEAdvertisementPacket(
                 peripheralID: initialUUID,
@@ -169,7 +169,6 @@ struct BLEFingerprintTests {
         )
         #expect(sampleAfterLongPause?.rssi == -66.0)
 
-        // Never locks onto the user's OTHER paired tracker even after > 5s silence
         let ignoredOtherPaired = matcher.accept(
             BLEAdvertisementPacket(
                 peripheralID: otherPairedBagUUID,
@@ -181,7 +180,6 @@ struct BLEFingerprintTests {
         )
         #expect(ignoredOtherPaired == nil)
 
-        // Tracker rotates its BLE random address at t = 317.0s (7.0s > 4.0s silence, coherent RSSI -64 dBm)
         let rotatedSample = matcher.accept(
             BLEAdvertisementPacket(
                 peripheralID: rotatedUUID,

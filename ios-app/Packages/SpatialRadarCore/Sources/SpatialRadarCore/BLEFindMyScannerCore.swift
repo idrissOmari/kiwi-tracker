@@ -1,5 +1,7 @@
 import Foundation
 
+// MARK: - Raw BLE Advertisement Packet
+
 public struct BLEAdvertisementPacket: Sendable, Equatable {
     public let peripheralID: UUID
     public let localName: String?
@@ -25,14 +27,24 @@ public struct BLEAdvertisementPacket: Sendable, Equatable {
     }
 
     public var isValidSignal: Bool {
-        rssi < 0 && rssi >= -105 && rssi != 127
+        BLESignalValidator.isValid(rssi: rssi)
     }
 }
+
+// MARK: - Apple Find My Manufacturer Payload Decoding
 
 public struct DecodedManufacturerSignature: Sendable, Equatable {
     public static let appleCompanyID: UInt16 = 0x004C
     public static let findMyOfflineFindingType: UInt8 = 0x12
+    public static let continuityProximityPairingType: UInt8 = 0x07
+    public static let findMyNearbyActionType: UInt8 = 0x19
     public static let findMyServiceUUID = "FD44"
+
+    private static let compatiblePayloadTypes: Set<UInt8> = [
+        findMyOfflineFindingType,
+        continuityProximityPairingType,
+        findMyNearbyActionType
+    ]
 
     public let companyID: UInt16
     public let payloadType: UInt8?
@@ -52,223 +64,154 @@ public struct DecodedManufacturerSignature: Sendable, Equatable {
     }
 
     public var isAppleFindMyCompatible: Bool {
-        companyID == Self.appleCompanyID && (payloadType == Self.findMyOfflineFindingType || payloadType == 0x07 || payloadType == 0x19)
+        guard companyID == Self.appleCompanyID, let payloadType else { return false }
+        return Self.compatiblePayloadTypes.contains(payloadType)
     }
 }
 
 public enum BLEManufacturerParser {
+    private enum ByteOffset {
+        static let companyIDLow = 0
+        static let companyIDHigh = 1
+        static let payloadType = 2
+        static let declaredLength = 3
+        static let rotatingKeyPayloadStart = 4
+    }
+
     public static func decode(_ data: Data?) -> DecodedManufacturerSignature? {
         guard let data, data.count >= 2 else { return nil }
-        let start = data.startIndex
-        let low = UInt16(data[start])
-        let high = UInt16(data[data.index(after: start)]) << 8
-        let companyID = low | high
 
+        let companyID = decodeLittleEndianUInt16(from: data)
         guard data.count >= 3 else {
-            return DecodedManufacturerSignature(companyID: companyID, payloadType: nil, payloadLength: nil)
+            return DecodedManufacturerSignature(
+                companyID: companyID,
+                payloadType: nil,
+                payloadLength: nil
+            )
         }
-        let typeByte = data[data.index(start, offsetBy: 2)]
-        let declaredLength: Int? = data.count >= 4 ? Int(data[data.index(start, offsetBy: 3)]) : (data.count - 3)
+
+        let start = data.startIndex
+        let payloadType = data[data.index(start, offsetBy: ByteOffset.payloadType)]
+        let declaredLength: Int = data.count >= 4
+            ? Int(data[data.index(start, offsetBy: ByteOffset.declaredLength)])
+            : (data.count - ByteOffset.declaredLength)
 
         let payloadHex: String?
-        if data.count > 4 {
-            let bodySlice = data[data.index(start, offsetBy: 4)..<data.endIndex]
-            payloadHex = bodySlice.map { String(format: "%02X", $0) }.joined()
+        if data.count > ByteOffset.rotatingKeyPayloadStart {
+            let payloadRange = data.index(start, offsetBy: ByteOffset.rotatingKeyPayloadStart)..<data.endIndex
+            payloadHex = data[payloadRange].map { String(format: "%02X", $0) }.joined()
         } else {
             payloadHex = nil
         }
 
         return DecodedManufacturerSignature(
             companyID: companyID,
-            payloadType: typeByte,
+            payloadType: payloadType,
             payloadLength: declaredLength,
             rotatingPayloadHex: payloadHex
         )
     }
 
+    public static func formatShortHardwareID(_ uuid: UUID) -> String {
+        let hexDigits = uuid.uuidString.replacingOccurrences(of: "-", with: "").uppercased()
+        let firstGroup = hexDigits.prefix(4)
+        let secondGroup = hexDigits.dropFirst(4).prefix(4)
+        return "#\(firstGroup)-\(secondGroup)"
+    }
+
     public static func isFindMyCandidate(_ packet: BLEAdvertisementPacket) -> Bool {
-        if let sig = decode(packet.manufacturerData), sig.isAppleFindMyCompatible {
+        if let signature = decode(packet.manufacturerData), signature.isAppleFindMyCompatible {
             return true
         }
         return packet.serviceUUIDs.contains(DecodedManufacturerSignature.findMyServiceUUID)
     }
+
+    private static func decodeLittleEndianUInt16(from data: Data) -> UInt16 {
+        let start = data.startIndex
+        let low = UInt16(data[data.index(start, offsetBy: ByteOffset.companyIDLow)])
+        let high = UInt16(data[data.index(start, offsetBy: ByteOffset.companyIDHigh)]) << 8
+        return low | high
+    }
 }
 
-public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
-    public let id: UUID
-    public var label: String
-    public var iconName: String
-    public let companyID: UInt16
-    public let payloadType: UInt8?
-    public let payloadLength: Int?
-    public var lastPayloadFingerprintHex: String?
-    public let serviceUUIDs: [String]
-    public let calibratedTxPowerAt1m: Double
-    public var activeSessionPeripheralID: UUID?
-    public var lastSeenTimestamp: TimeInterval?
-    public var targetCoordinate: GeoCoordinate?
-    public let enrolledAt: Date
+// MARK: - Live Candidate Metadata & Reduced-Sensitivity Pairing Evaluator
+
+/// Live identification details of a close BLE candidate currently sensed during pairing.
+public struct DetectedCandidateInfo: Sendable, Equatable {
+    public let peripheralID: UUID
+    public let shortID: String
+    public let localName: String?
+    public let companyIDHex: String?
+    public let payloadTypeHex: String?
+    public let rotatingPayloadHex: String?
+    public let averageRSSI: Double
+    public let sampleCount: Int
+    public let requiredCount: Int
 
     public init(
-        id: UUID = UUID(),
-        label: String,
-        iconName: String = "tag.fill",
-        companyID: UInt16 = DecodedManufacturerSignature.appleCompanyID,
-        payloadType: UInt8? = DecodedManufacturerSignature.findMyOfflineFindingType,
-        payloadLength: Int? = nil,
-        lastPayloadFingerprintHex: String? = nil,
-        serviceUUIDs: [String] = [DecodedManufacturerSignature.findMyServiceUUID],
-        calibratedTxPowerAt1m: Double = -59.0,
-        activeSessionPeripheralID: UUID? = nil,
-        lastSeenTimestamp: TimeInterval? = nil,
-        targetCoordinate: GeoCoordinate? = nil,
-        enrolledAt: Date = Date()
+        peripheralID: UUID,
+        localName: String?,
+        decoded: DecodedManufacturerSignature?,
+        averageRSSI: Double,
+        sampleCount: Int,
+        requiredCount: Int
     ) {
-        self.id = id
-        self.label = label
-        self.iconName = iconName
-        self.companyID = companyID
-        self.payloadType = payloadType
-        self.payloadLength = payloadLength
-        self.lastPayloadFingerprintHex = lastPayloadFingerprintHex
-        self.serviceUUIDs = serviceUUIDs.map { $0.uppercased() }
-        self.calibratedTxPowerAt1m = calibratedTxPowerAt1m
-        self.activeSessionPeripheralID = activeSessionPeripheralID
-        self.lastSeenTimestamp = lastSeenTimestamp
-        self.targetCoordinate = targetCoordinate
-        self.enrolledAt = enrolledAt
-    }
-
-    public static func ugreenFineTrackDefault(label: String = "UGREEN FineTrack") -> TrackerFingerprint {
-        TrackerFingerprint(
-            label: label,
-            iconName: "tag.fill",
-            companyID: DecodedManufacturerSignature.appleCompanyID,
-            payloadType: DecodedManufacturerSignature.findMyOfflineFindingType,
-            payloadLength: nil,
-            serviceUUIDs: [DecodedManufacturerSignature.findMyServiceUUID],
-            calibratedTxPowerAt1m: -59.0
-        )
-    }
-
-    public func matchesSignature(of packet: BLEAdvertisementPacket) -> Bool {
-        if let decoded = BLEManufacturerParser.decode(packet.manufacturerData) {
-            guard decoded.companyID == companyID else { return false }
-            if let expectedType = payloadType, let actualType = decoded.payloadType, expectedType != actualType {
-                return false
-            }
-            if let expectedLength = payloadLength, let actualLength = decoded.payloadLength, expectedLength != actualLength {
-                return false
-            }
-            return true
-        }
-        if !serviceUUIDs.isEmpty {
-            return !Set(serviceUUIDs).isDisjoint(with: Set(packet.serviceUUIDs))
-        }
-        return false
-    }
-}
-
-/// Manages a persistent multi-tracker catalog and the user's currently selected tracker.
-public struct TrackerCatalog: Codable, Sendable, Equatable {
-    public private(set) var trackers: [TrackerFingerprint]
-    public var selectedTrackerID: UUID?
-
-    public init(trackers: [TrackerFingerprint] = [], selectedTrackerID: UUID? = nil) {
-        self.trackers = trackers
-        if let selectedTrackerID, trackers.contains(where: { $0.id == selectedTrackerID }) {
-            self.selectedTrackerID = selectedTrackerID
-        } else {
-            self.selectedTrackerID = trackers.first?.id
-        }
-    }
-
-    public var selectedTracker: TrackerFingerprint? {
-        guard let selectedTrackerID else { return trackers.first }
-        return trackers.first(where: { $0.id == selectedTrackerID }) ?? trackers.first
-    }
-
-    public mutating func addOrUpdate(_ tracker: TrackerFingerprint, selectImmediately: Bool = true) {
-        if let index = trackers.firstIndex(where: { $0.id == tracker.id }) {
-            trackers[index] = tracker
-        } else {
-            trackers.append(tracker)
-        }
-        if selectImmediately || selectedTrackerID == nil {
-            selectedTrackerID = tracker.id
-        }
-    }
-
-    public mutating func select(trackerID: UUID) {
-        guard trackers.contains(where: { $0.id == trackerID }) else { return }
-        selectedTrackerID = trackerID
-    }
-
-    public mutating func remove(trackerID: UUID) {
-        trackers.removeAll { $0.id == trackerID }
-        if selectedTrackerID == trackerID {
-            selectedTrackerID = trackers.first?.id
-        }
-    }
-
-    public mutating func rename(trackerID: UUID, newLabel: String, newIconName: String? = nil) {
-        guard let idx = trackers.firstIndex(where: { $0.id == trackerID }) else { return }
-        let trimmed = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            trackers[idx].label = trimmed
-        }
-        if let newIconName, !newIconName.isEmpty {
-            trackers[idx].iconName = newIconName
-        }
-    }
-
-    public mutating func setTargetCoordinate(_ coordinate: GeoCoordinate?, for trackerID: UUID) {
-        guard let idx = trackers.firstIndex(where: { $0.id == trackerID }) else { return }
-        trackers[idx].targetCoordinate = coordinate
-    }
-
-    /// Returns active BLE peripheral UUIDs belonging to all OTHER paired trackers so they don't collide.
-    public func excludedPeripheralIDs(except trackerID: UUID? = nil) -> Set<UUID> {
-        var ids = Set<UUID>()
-        for item in trackers where item.id != trackerID {
-            if let periph = item.activeSessionPeripheralID {
-                ids.insert(periph)
-            }
-        }
-        return ids
+        self.peripheralID = peripheralID
+        self.shortID = BLEManufacturerParser.formatShortHardwareID(peripheralID)
+        self.localName = localName
+        self.companyIDHex = decoded.map { String(format: "0x%04X", $0.companyID) }
+        self.payloadTypeHex = decoded?.payloadType.map { String(format: "0x%02X", $0) }
+        self.rotatingPayloadHex = decoded?.rotatingPayloadHex
+        self.averageRSSI = averageRSSI
+        self.sampleCount = sampleCount
+        self.requiredCount = requiredCount
     }
 }
 
 public enum ProximityEnrollmentStatus: Sendable, Equatable {
-    case waitingForCloseProximity(strongestRSSI: Double?)
-    case collecting(candidateID: UUID, sampleCount: Int, requiredCount: Int, averageRSSI: Double)
-    case ambiguousMultipleStrongEmitters
-    case alreadyPaired(peripheralID: UUID)
+    case waitingForCloseProximity(closestCandidate: DetectedCandidateInfo?)
+    case collecting(candidate: DetectedCandidateInfo)
+    case ambiguousMultipleStrongEmitters(candidates: [DetectedCandidateInfo])
     case enrolled(TrackerFingerprint)
 }
 
-/// Enrolls a tracker placed within < 10 cm of the phone (> -45 dBm, >= 5 samples in 2.5s, >= 10 dBm isolation).
+/// Reduced-sensitivity close-contact detector:
+/// - Completely ignores any already-paired tracker (by peripheral UUID or Find My payload hex).
+/// - Completely drops any signal weaker than `strictDetectionCutoffRSSI` (default `-50 dBm`) so distant devices are ignored.
+/// - Requires immediate physical proximity (`> minimumProximityRSSI`, default `-42 dBm`) to lock and enroll.
 public struct ProximityEnrollmentEvaluator: Sendable {
+    private struct RankedCandidate {
+        let info: DetectedCandidateInfo
+        let packets: [BLEAdvertisementPacket]
+        let decoded: DecodedManufacturerSignature?
+    }
+
     public let minimumProximityRSSI: Double
+    public let strictDetectionCutoffRSSI: Double
     public let requiredSampleCount: Int
     public let windowDurationSeconds: TimeInterval
     public let isolationMarginDBm: Double
     public let excludedPeripheralIDs: Set<UUID>
+    public let excludedPayloadHexes: Set<String>
 
     private var recentPackets: [BLEAdvertisementPacket] = []
 
     public init(
-        minimumProximityRSSI: Double = -45.0,
+        minimumProximityRSSI: Double = -42.0,
+        strictDetectionCutoffRSSI: Double = -50.0,
         requiredSampleCount: Int = 5,
-        windowDurationSeconds: TimeInterval = 2.5,
+        windowDurationSeconds: TimeInterval = 3.0,
         isolationMarginDBm: Double = 10.0,
-        excludedPeripheralIDs: Set<UUID> = []
+        excludedPeripheralIDs: Set<UUID> = [],
+        excludedPayloadHexes: Set<String> = []
     ) {
         self.minimumProximityRSSI = minimumProximityRSSI
+        self.strictDetectionCutoffRSSI = min(strictDetectionCutoffRSSI, minimumProximityRSSI)
         self.requiredSampleCount = requiredSampleCount
         self.windowDurationSeconds = windowDurationSeconds
         self.isolationMarginDBm = isolationMarginDBm
         self.excludedPeripheralIDs = excludedPeripheralIDs
+        self.excludedPayloadHexes = excludedPayloadHexes
     }
 
     public mutating func reset() {
@@ -278,80 +221,132 @@ public struct ProximityEnrollmentEvaluator: Sendable {
     public mutating func ingest(
         _ packet: BLEAdvertisementPacket,
         trackerLabel: String = "UGREEN FineTrack",
-        iconName: String = "tag.fill"
+        iconName: String = TrackerFingerprint.defaultIconName
     ) -> ProximityEnrollmentStatus {
-        guard packet.isValidSignal else {
-            return .waitingForCloseProximity(strongestRSSI: recentPackets.map(\.rssi).max())
+        pruneExpiredPackets(relativeTo: packet.timestamp)
+
+        guard packet.isValidSignal,
+              !isAlreadyPairedEmitter(packet),
+              packet.rssi >= strictDetectionCutoffRSSI else {
+            return currentWaitingStatus()
         }
 
         recentPackets.append(packet)
-        let cutoff = packet.timestamp - windowDurationSeconds
-        recentPackets.removeAll { $0.timestamp < cutoff }
 
-        var grouped: [UUID: [BLEAdvertisementPacket]] = [:]
-        for item in recentPackets {
-            grouped[item.peripheralID, default: []].append(item)
+        let ranked = rankedCandidates()
+        guard let leader = ranked.first else {
+            return .waitingForCloseProximity(closestCandidate: nil)
         }
 
-        let averages: [(id: UUID, avgRSSI: Double, packets: [BLEAdvertisementPacket])] = grouped.map { id, list in
-            let mean = list.reduce(0.0) { $0 + $1.rssi } / Double(list.count)
-            return (id, mean, list)
-        }.sorted { $0.avgRSSI > $1.avgRSSI }
-
-        guard let leader = averages.first else {
-            return .waitingForCloseProximity(strongestRSSI: nil)
+        guard leader.info.averageRSSI > minimumProximityRSSI else {
+            return .waitingForCloseProximity(closestCandidate: leader.info)
         }
 
-        guard leader.avgRSSI > minimumProximityRSSI else {
-            return .waitingForCloseProximity(strongestRSSI: leader.avgRSSI)
-        }
-
-        // Prevent re-pairing an already registered tracker held against the phone
-        if excludedPeripheralIDs.contains(leader.id) {
-            return .alreadyPaired(peripheralID: leader.id)
-        }
-
-        if averages.count >= 2 {
-            let runnerUp = averages[1]
-            if (leader.avgRSSI - runnerUp.avgRSSI) < isolationMarginDBm {
-                return .ambiguousMultipleStrongEmitters
+        if ranked.count >= 2 {
+            let runnerUp = ranked[1]
+            if (leader.info.averageRSSI - runnerUp.info.averageRSSI) < isolationMarginDBm {
+                return .ambiguousMultipleStrongEmitters(candidates: [leader.info, runnerUp.info])
             }
         }
 
         let closeSamples = leader.packets.filter { $0.rssi > minimumProximityRSSI }
         guard closeSamples.count >= requiredSampleCount else {
-            return .collecting(
-                candidateID: leader.id,
+            let collectingInfo = DetectedCandidateInfo(
+                peripheralID: leader.info.peripheralID,
+                localName: leader.info.localName,
+                decoded: leader.decoded,
+                averageRSSI: leader.info.averageRSSI,
                 sampleCount: closeSamples.count,
-                requiredCount: requiredSampleCount,
-                averageRSSI: leader.avgRSSI
+                requiredCount: requiredSampleCount
             )
+            return .collecting(candidate: collectingInfo)
         }
 
         let representative = closeSamples.last ?? packet
-        let decoded = BLEManufacturerParser.decode(representative.manufacturerData)
-        let fingerprint = TrackerFingerprint(
-            label: trackerLabel,
+        return .enrolled(
+            makeFingerprint(
+                from: representative,
+                leader: leader.info,
+                label: trackerLabel,
+                iconName: iconName,
+                timestamp: packet.timestamp
+            )
+        )
+    }
+
+    private mutating func pruneExpiredPackets(relativeTo timestamp: TimeInterval) {
+        let cutoff = timestamp - windowDurationSeconds
+        recentPackets.removeAll { $0.timestamp < cutoff }
+    }
+
+    private func isAlreadyPairedEmitter(_ packet: BLEAdvertisementPacket) -> Bool {
+        if excludedPeripheralIDs.contains(packet.peripheralID) {
+            return true
+        }
+        guard let payloadHex = BLEManufacturerParser.decode(packet.manufacturerData)?.rotatingPayloadHex else {
+            return false
+        }
+        return excludedPayloadHexes.contains(payloadHex)
+    }
+
+    private func currentWaitingStatus() -> ProximityEnrollmentStatus {
+        .waitingForCloseProximity(closestCandidate: rankedCandidates().first?.info)
+    }
+
+    private func rankedCandidates() -> [RankedCandidate] {
+        let packetsByPeripheral = Dictionary(grouping: recentPackets, by: \.peripheralID)
+        return packetsByPeripheral.compactMap { peripheralID, packets in
+            guard let latestPacket = packets.last else { return nil }
+            let meanRSSI = packets.reduce(0.0) { $0 + $1.rssi } / Double(packets.count)
+            let decoded = BLEManufacturerParser.decode(latestPacket.manufacturerData)
+            let closeSampleCount = packets.filter { $0.rssi > minimumProximityRSSI }.count
+            let candidateInfo = DetectedCandidateInfo(
+                peripheralID: peripheralID,
+                localName: latestPacket.localName,
+                decoded: decoded,
+                averageRSSI: meanRSSI,
+                sampleCount: closeSampleCount,
+                requiredCount: requiredSampleCount
+            )
+            return RankedCandidate(info: candidateInfo, packets: packets, decoded: decoded)
+        }
+        .sorted { $0.info.averageRSSI > $1.info.averageRSSI }
+    }
+
+    private func makeFingerprint(
+        from representativePacket: BLEAdvertisementPacket,
+        leader: DetectedCandidateInfo,
+        label: String,
+        iconName: String,
+        timestamp: TimeInterval
+    ) -> TrackerFingerprint {
+        let decoded = BLEManufacturerParser.decode(representativePacket.manufacturerData)
+        return TrackerFingerprint(
+            label: label,
             iconName: iconName,
             companyID: decoded?.companyID ?? DecodedManufacturerSignature.appleCompanyID,
             payloadType: decoded?.payloadType,
             payloadLength: decoded?.payloadLength,
             lastPayloadFingerprintHex: decoded?.rotatingPayloadHex,
-            serviceUUIDs: representative.serviceUUIDs,
-            calibratedTxPowerAt1m: -59.0,
-            activeSessionPeripheralID: leader.id,
-            lastSeenTimestamp: packet.timestamp
+            serviceUUIDs: representativePacket.serviceUUIDs,
+            calibratedTxPowerAt1m: LogDistanceRadioModel.defaultTxPowerAt1m,
+            enrolledRSSIAtPairing: leader.averageRSSI,
+            activeSessionPeripheralID: leader.peripheralID,
+            lastSeenTimestamp: timestamp
         )
-        return .enrolled(fingerprint)
     }
 }
 
-/// Tracks an enrolled Find My beacon across an active session, surviving BLE MAC / UUID rotations
-/// while ignoring other paired trackers in the user's catalog.
+// MARK: - Active Session Tracker Matcher (BLE MAC Rotation Resilient)
+
 public struct SessionTrackerMatcher: Sendable {
+    private static let rssiSmoothingPreviousWeight: Double = 0.7
+    private static let rssiSmoothingIncomingWeight: Double = 0.3
+
     public private(set) var fingerprint: TrackerFingerprint
     public private(set) var lastSmoothedRSSI: Double?
     public let excludedPeripheralIDs: Set<UUID>
+    public let excludedPayloadHexes: Set<String>
 
     public let activeLockTimeoutSeconds: TimeInterval = 20.0
     public let rotationSilenceThresholdSeconds: TimeInterval = 4.0
@@ -359,79 +354,100 @@ public struct SessionTrackerMatcher: Sendable {
 
     private var hasReceivedPacketInCurrentRun: Bool = false
 
-    public init(fingerprint: TrackerFingerprint, excludedPeripheralIDs: Set<UUID> = []) {
+    public init(
+        fingerprint: TrackerFingerprint,
+        excludedPeripheralIDs: Set<UUID> = [],
+        excludedPayloadHexes: Set<String> = []
+    ) {
         self.fingerprint = fingerprint
         self.excludedPeripheralIDs = excludedPeripheralIDs
+        self.excludedPayloadHexes = excludedPayloadHexes
     }
 
     public mutating func accept(_ packet: BLEAdvertisementPacket) -> RSSISample? {
-        guard packet.isValidSignal else { return nil }
-        guard !excludedPeripheralIDs.contains(packet.peripheralID) else { return nil }
+        guard packet.isValidSignal,
+              !excludedPeripheralIDs.contains(packet.peripheralID) else {
+            return nil
+        }
 
         let decoded = BLEManufacturerParser.decode(packet.manufacturerData)
-
-        // 1. Direct match on bound peripheral UUID or identical Find My rolling key payload
-        if let lockedID = fingerprint.activeSessionPeripheralID, packet.peripheralID == lockedID {
-            if let hex = decoded?.rotatingPayloadHex {
-                fingerprint.lastPayloadFingerprintHex = hex
-            }
-            recordAccepted(packet)
-            return RSSISample(rssi: packet.rssi, timestamp: packet.timestamp)
-        }
-
-        if let savedHex = fingerprint.lastPayloadFingerprintHex,
-           !savedHex.isEmpty,
-           let incomingHex = decoded?.rotatingPayloadHex,
-           savedHex == incomingHex {
-            fingerprint.activeSessionPeripheralID = packet.peripheralID
-            recordAccepted(packet)
-            return RSSISample(rssi: packet.rssi, timestamp: packet.timestamp)
-        }
-
-        // 2. While the bound tracker was heard < 4.0s ago in this run, ignore all other emitters
-        if hasReceivedPacketInCurrentRun,
-           let lastSeen = fingerprint.lastSeenTimestamp,
-           (packet.timestamp - lastSeen) <= rotationSilenceThresholdSeconds {
+        if let incomingHex = decoded?.rotatingPayloadHex,
+           excludedPayloadHexes.contains(incomingHex) {
             return nil
         }
 
-        // If we haven't heard anything yet in this run, still respect a recent pairing timestamp (< 4.0s)
-        if !hasReceivedPacketInCurrentRun,
-           let lastSeen = fingerprint.lastSeenTimestamp,
-           packet.timestamp >= lastSeen,
-           (packet.timestamp - lastSeen) <= rotationSilenceThresholdSeconds {
+        // 1. Direct match on bound peripheral UUID or identical rolling Find My payload
+        if matchesDirectlyBoundIdentity(packet: packet, decoded: decoded) {
+            return bindAndAccept(packet: packet, decoded: decoded)
+        }
+
+        // 2. While the bound tracker was heard < 4.0s ago, ignore all other emitters
+        guard !isWithinSilenceGuardWindow(at: packet.timestamp) else {
             return nil
         }
 
-        // 3. Post-MAC-rotation handover (> 4.0s silence on previous UUID/payload)
-        guard fingerprint.matchesSignature(of: packet) else {
+        // 3. Post-MAC-rotation handover (> 4.0s silence with matching signature & coherent RSSI)
+        guard fingerprint.matchesSignature(of: packet),
+              isCoherentRSSIForRotation(incomingRSSI: packet.rssi, at: packet.timestamp) else {
             return nil
         }
 
-        if hasReceivedPacketInCurrentRun,
-           let previousRSSI = lastSmoothedRSSI,
-           let lastSeen = fingerprint.lastSeenTimestamp,
-           (packet.timestamp - lastSeen) <= activeLockTimeoutSeconds {
-            guard abs(packet.rssi - previousRSSI) <= maxRotationRSSIJumpDBm else {
-                return nil
-            }
-        }
-
-        fingerprint.activeSessionPeripheralID = packet.peripheralID
-        if let hex = decoded?.rotatingPayloadHex {
-            fingerprint.lastPayloadFingerprintHex = hex
-        }
-        recordAccepted(packet)
-        return RSSISample(rssi: packet.rssi, timestamp: packet.timestamp)
+        return bindAndAccept(packet: packet, decoded: decoded)
     }
 
-    private mutating func recordAccepted(_ packet: BLEAdvertisementPacket) {
+    private func matchesDirectlyBoundIdentity(
+        packet: BLEAdvertisementPacket,
+        decoded: DecodedManufacturerSignature?
+    ) -> Bool {
+        if let lockedID = fingerprint.activeSessionPeripheralID, packet.peripheralID == lockedID {
+            return true
+        }
+        if let savedHex = fingerprint.lastPayloadFingerprintHex,
+           !savedHex.isEmpty,
+           savedHex == decoded?.rotatingPayloadHex {
+            return true
+        }
+        return false
+    }
+
+    private func isWithinSilenceGuardWindow(at timestamp: TimeInterval) -> Bool {
+        guard let lastSeen = fingerprint.lastSeenTimestamp else { return false }
+        let elapsed = timestamp - lastSeen
+        if hasReceivedPacketInCurrentRun {
+            return elapsed <= rotationSilenceThresholdSeconds
+        }
+        return elapsed >= 0 && elapsed <= rotationSilenceThresholdSeconds
+    }
+
+    private func isCoherentRSSIForRotation(incomingRSSI: Double, at timestamp: TimeInterval) -> Bool {
+        guard hasReceivedPacketInCurrentRun,
+              let previousRSSI = lastSmoothedRSSI,
+              let lastSeen = fingerprint.lastSeenTimestamp,
+              (timestamp - lastSeen) <= activeLockTimeoutSeconds else {
+            return true
+        }
+        return abs(incomingRSSI - previousRSSI) <= maxRotationRSSIJumpDBm
+    }
+
+    private mutating func bindAndAccept(
+        packet: BLEAdvertisementPacket,
+        decoded: DecodedManufacturerSignature?
+    ) -> RSSISample {
+        fingerprint.activeSessionPeripheralID = packet.peripheralID
+        if let rotatingHex = decoded?.rotatingPayloadHex {
+            fingerprint.lastPayloadFingerprintHex = rotatingHex
+        }
         hasReceivedPacketInCurrentRun = true
         fingerprint.lastSeenTimestamp = packet.timestamp
-        if let current = lastSmoothedRSSI {
-            lastSmoothedRSSI = current * 0.7 + packet.rssi * 0.3
+
+        if let currentRSSI = lastSmoothedRSSI {
+            lastSmoothedRSSI =
+                currentRSSI * Self.rssiSmoothingPreviousWeight +
+                packet.rssi * Self.rssiSmoothingIncomingWeight
         } else {
             lastSmoothedRSSI = packet.rssi
         }
+
+        return RSSISample(rssi: packet.rssi, timestamp: packet.timestamp)
     }
 }

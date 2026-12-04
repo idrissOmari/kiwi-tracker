@@ -1,13 +1,18 @@
 import SpatialRadarCore
 import SwiftUI
 
+private struct IdentifiedSheetID: Identifiable {
+    let id: UUID
+}
+
 /// Step 1 & Step 2 Home Screen:
-/// 1. Pair one or more UGREEN trackers
-/// 2. Select a tracker from the list
+/// 1. Pair one or more UGREEN trackers (showing live tracker IDs & ignoring already-paired trackers)
+/// 2. Select a tracker from the list (or inspect its full technical details via ⓘ)
 /// 3. Tap "Localiser" to open the AR camera & 3D guiding arrow
 public struct TrackerHomeView: View {
     @Bindable public var viewModel: RadarSessionViewModel
     @State private var isShowingPairingSheet = false
+    @State private var detailSheetTarget: IdentifiedSheetID?
     @State private var trackerForCoordinateSheet: TrackerFingerprint?
     @State private var trackerToRename: TrackerFingerprint?
 
@@ -18,7 +23,7 @@ public struct TrackerHomeView: View {
     public var body: some View {
         NavigationStack {
             ZStack {
-                Color(red: 0.05, green: 0.07, blue: 0.10)
+                PulseFindTheme.homeBackground
                     .ignoresSafeArea()
 
                 ScrollView {
@@ -54,6 +59,10 @@ public struct TrackerHomeView: View {
             }
             .sheet(isPresented: $isShowingPairingSheet) {
                 ProximityEnrollmentSheet(viewModel: viewModel)
+                    .presentationDetents([.large])
+            }
+            .sheet(item: $detailSheetTarget) { item in
+                TrackerDetailSheet(viewModel: viewModel, trackerID: item.id)
                     .presentationDetents([.large])
             }
             .sheet(item: $trackerForCoordinateSheet) { tracker in
@@ -93,7 +102,7 @@ public struct TrackerHomeView: View {
                     .fill(
                         isCompleted
                             ? Color.green
-                            : (isActive ? Color(red: 0.22, green: 0.74, blue: 0.97) : Color.white.opacity(0.14))
+                            : (isActive ? PulseFindTheme.ionCyan : Color.white.opacity(0.14))
                     )
                     .frame(width: 22, height: 22)
                 if isCompleted {
@@ -118,11 +127,11 @@ public struct TrackerHomeView: View {
         VStack(spacing: 20) {
             ZStack {
                 Circle()
-                    .fill(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.15))
+                    .fill(PulseFindTheme.ionCyan.opacity(0.15))
                     .frame(width: 88, height: 88)
                 Image(systemName: "sensor.tag.radiowaves.forward.fill")
                     .font(.system(size: 38, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.22, green: 0.74, blue: 0.97))
+                    .foregroundStyle(PulseFindTheme.ionCyan)
             }
             .padding(.top, 8)
 
@@ -131,7 +140,7 @@ public struct TrackerHomeView: View {
                     .font(.title3.weight(.bold))
                     .foregroundStyle(.white)
 
-                Text("Commencez par appairer vos trackers UGREEN un par un en les approchant de votre iPhone. Vous pourrez ensuite choisir lequel localiser avec la caméra et la flèche 3D.")
+                Text("Appairez vos trackers UGREEN un par un au contact direct (< 5 cm). Chaque tracker affiche son identifiant unique et les trackers déjà appairés sont automatiquement ignorés.")
                     .font(.subheadline)
                     .foregroundStyle(Color.white.opacity(0.72))
                     .multilineTextAlignment(.center)
@@ -145,7 +154,7 @@ public struct TrackerHomeView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 16)
                     .background(
-                        Color(red: 0.22, green: 0.74, blue: 0.97),
+                        PulseFindTheme.ionCyan,
                         in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                     )
                     .foregroundStyle(.black)
@@ -195,7 +204,7 @@ public struct TrackerHomeView: View {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.14), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
                 )
-                .foregroundStyle(Color(red: 0.22, green: 0.74, blue: 0.97))
+                .foregroundStyle(PulseFindTheme.ionCyan)
             }
             .padding(.top, 4)
         }
@@ -203,9 +212,9 @@ public struct TrackerHomeView: View {
 
     private func trackerRowCard(_ tracker: TrackerFingerprint) -> some View {
         let isSelected = viewModel.selectedTracker?.id == tracker.id
-        let accent = Color(red: 0.22, green: 0.74, blue: 0.97)
+        let accent = PulseFindTheme.ionCyan
 
-        return HStack(spacing: 14) {
+        return HStack(spacing: 10) {
             Button {
                 viewModel.selectTracker(tracker.id)
             } label: {
@@ -226,12 +235,12 @@ public struct TrackerHomeView: View {
                             .lineLimit(1)
 
                         HStack(spacing: 8) {
-                            Label("Appairé", systemImage: "dot.radiowaves.left.and.right")
-                                .font(.caption)
-                                .foregroundStyle(.green)
+                            Text(tracker.shortHardwareID)
+                                .font(.caption.monospaced().weight(.semibold))
+                                .foregroundStyle(Color.white.opacity(0.78))
 
                             if tracker.targetCoordinate != nil {
-                                Label("GPS enregistré", systemImage: "location.fill")
+                                Label("GPS", systemImage: "location.fill")
                                     .font(.caption)
                                     .foregroundStyle(accent)
                             }
@@ -248,7 +257,24 @@ public struct TrackerHomeView: View {
             }
             .buttonStyle(.plain)
 
+            // Direct 1-tap button to open full tracker details
+            Button {
+                detailSheetTarget = IdentifiedSheetID(id: tracker.id)
+            } label: {
+                Image(systemName: "info.circle")
+                    .font(.title3)
+                    .foregroundStyle(Color.white.opacity(0.75))
+                    .frame(width: 34, height: 36)
+            }
+            .accessibilityLabel("Détails du tracker \(tracker.label)")
+
             Menu {
+                Button {
+                    detailSheetTarget = IdentifiedSheetID(id: tracker.id)
+                } label: {
+                    Label("Voir les détails & identifiant", systemImage: "info.circle")
+                }
+
                 Button {
                     trackerToRename = tracker
                 } label: {
@@ -273,7 +299,7 @@ public struct TrackerHomeView: View {
                 Image(systemName: "ellipsis.circle")
                     .font(.title3)
                     .foregroundStyle(Color.white.opacity(0.65))
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 36)
             }
         }
         .padding(16)
@@ -290,7 +316,7 @@ public struct TrackerHomeView: View {
     private func bottomLocateBar(for tracker: TrackerFingerprint) -> some View {
         VStack(spacing: 10) {
             HStack {
-                Label("Sélectionné : \(tracker.label)", systemImage: tracker.iconName)
+                Label("\(tracker.label) (\(tracker.shortHardwareID))", systemImage: tracker.iconName)
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(Color.white.opacity(0.85))
                     .lineLimit(1)
@@ -298,17 +324,14 @@ public struct TrackerHomeView: View {
                 Spacer()
 
                 Button {
-                    trackerForCoordinateSheet = tracker
+                    detailSheetTarget = IdentifiedSheetID(id: tracker.id)
                 } label: {
-                    Label(
-                        tracker.targetCoordinate != nil ? "GPS actif" : "Ajouter GPS",
-                        systemImage: tracker.targetCoordinate != nil ? "location.fill" : "location"
-                    )
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.white.opacity(0.12), in: Capsule())
-                    .foregroundStyle(.white)
+                    Label("Détails", systemImage: "info.circle")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.white)
                 }
             }
 
@@ -325,7 +348,7 @@ public struct TrackerHomeView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 16)
                 .background(
-                    Color(red: 0.06, green: 0.73, blue: 0.51),
+                    PulseFindTheme.emerald,
                     in: RoundedRectangle(cornerRadius: 18, style: .continuous)
                 )
                 .foregroundStyle(.white)

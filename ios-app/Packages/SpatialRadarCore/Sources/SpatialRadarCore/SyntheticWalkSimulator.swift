@@ -9,46 +9,57 @@ public struct SyntheticRadarStep: Sendable, Equatable {
 
 /// Generates deterministic 3D ARKit camera trajectories + realistic indoor multipath BLE RSSI measurements.
 public enum SyntheticWalkSimulator {
+    private enum Constants {
+        static let sampleIntervalSeconds: TimeInterval = 0.15
+        static let lWalkInitialTimestamp: TimeInterval = 1_000.0
+        static let circularWalkInitialTimestamp: TimeInterval = 2_000.0
+        static let verticalBobAmplitudeMeters: Float = 0.08
+        static let multipathDipIntervalSteps: Int = 12
+        static let multipathDipPenaltyDBm: Double = -5.0
+        static let realisticRSSIRangeDBm: ClosedRange<Double> = -104.0 ... -20.0
+    }
+
+    /// Builds a right-handed ARKit camera transform where forward gaze is `-Z` in camera space.
     public static func makeCameraTransform(
         position: simd_float3,
         yawRadians: Float = 0.0
     ) -> simd_float4x4 {
-        let c = cos(yawRadians)
-        let s = sin(yawRadians)
-        // Standard right-handed ARKit camera transform (forward is -Z in camera space)
+        let cosine = cos(yawRadians)
+        let sine = sin(yawRadians)
         return simd_float4x4(
-            simd_float4(c, 0, -s, 0),
+            simd_float4(cosine, 0, -sine, 0),
             simd_float4(0, 1, 0, 0),
-            simd_float4(s, 0, c, 0),
+            simd_float4(sine, 0, cosine, 0),
             simd_float4(position.x, position.y, position.z, 1)
         )
     }
 
-    /// Generates an L-shaped indoor walk: `firstLegMeters` along +X, then `secondLegMeters` along -Z.
+    /// Generates an L-shaped indoor walk: `firstLegMeters` along `+X`, then `secondLegMeters` along `-Z`.
     public static func generateLWalk(
         origin: simd_float3 = .zero,
         target: simd_float3,
         firstLegMeters: Float = 2.0,
         secondLegMeters: Float = 2.0,
         stepSizeMeters: Float = 0.08,
-        txPowerAt1m: Double = -59.0,
-        pathLossExponent: Double = 2.6,
+        txPowerAt1m: Double = LogDistanceRadioModel.defaultTxPowerAt1m,
+        pathLossExponent: Double = LogDistanceRadioModel.defaultPathLossExponent,
         gaussianSigmaDBm: Double = 3.5,
         seed: UInt64 = 0x2026_1202
     ) -> [SyntheticRadarStep] {
         var rng = SplitMix64(seed: seed)
         var steps: [SyntheticRadarStep] = []
-        var timestamp: TimeInterval = 1_000.0
+        var timestamp = Constants.lWalkInitialTimestamp
 
-        let leg1Count = max(Int((firstLegMeters / stepSizeMeters).rounded()), 1)
-        let leg2Count = max(Int((secondLegMeters / stepSizeMeters).rounded()), 1)
+        let firstLegStepCount = max(Int((firstLegMeters / stepSizeMeters).rounded()), 1)
+        let secondLegStepCount = max(Int((secondLegMeters / stepSizeMeters).rounded()), 1)
 
-        for i in 0...leg1Count {
-            let x = Float(i) * (firstLegMeters / Float(leg1Count))
-            let pos = origin + simd_float3(x, 0, 0)
+        // First leg: walk along +X facing forward (yaw = 0)
+        for index in 0...firstLegStepCount {
+            let xOffset = Float(index) * (firstLegMeters / Float(firstLegStepCount))
+            let position = origin + simd_float3(xOffset, 0, 0)
             steps.append(
                 makeStep(
-                    at: pos,
+                    at: position,
                     yawRadians: 0,
                     target: target,
                     timestamp: timestamp,
@@ -58,16 +69,17 @@ public enum SyntheticWalkSimulator {
                     rng: &rng
                 )
             )
-            timestamp += 0.15
+            timestamp += Constants.sampleIntervalSeconds
         }
 
-        let corner = origin + simd_float3(firstLegMeters, 0, 0)
-        for j in 1...leg2Count {
-            let z = -Float(j) * (secondLegMeters / Float(leg2Count))
-            let pos = corner + simd_float3(0, 0, z)
+        // Second leg: turn 90 degrees and walk along -Z
+        let cornerPosition = origin + simd_float3(firstLegMeters, 0, 0)
+        for index in 1...secondLegStepCount {
+            let zOffset = -Float(index) * (secondLegMeters / Float(secondLegStepCount))
+            let position = cornerPosition + simd_float3(0, 0, zOffset)
             steps.append(
                 makeStep(
-                    at: pos,
+                    at: position,
                     yawRadians: -.pi / 2.0,
                     target: target,
                     timestamp: timestamp,
@@ -77,7 +89,7 @@ public enum SyntheticWalkSimulator {
                     rng: &rng
                 )
             )
-            timestamp += 0.15
+            timestamp += Constants.sampleIntervalSeconds
         }
 
         return steps
@@ -90,30 +102,33 @@ public enum SyntheticWalkSimulator {
         arcRadians: Float = 1.6 * .pi,
         sampleCount: Int = 60,
         target: simd_float3,
-        txPowerAt1m: Double = -59.0,
-        pathLossExponent: Double = 2.6,
+        txPowerAt1m: Double = LogDistanceRadioModel.defaultTxPowerAt1m,
+        pathLossExponent: Double = LogDistanceRadioModel.defaultPathLossExponent,
         gaussianSigmaDBm: Double = 4.0,
         includeMultipathDips: Bool = true,
         seed: UInt64 = 0xCAFE_BABE
     ) -> [SyntheticRadarStep] {
         var rng = SplitMix64(seed: seed)
         var steps: [SyntheticRadarStep] = []
-        var timestamp: TimeInterval = 2_000.0
+        var timestamp = Constants.circularWalkInitialTimestamp
+        let resolvedSampleCount = max(sampleCount, 2)
 
-        for idx in 0..<max(sampleCount, 2) {
-            let progress = Float(idx) / Float(sampleCount - 1)
+        for index in 0..<resolvedSampleCount {
+            let progress = Float(index) / Float(sampleCount - 1)
             let angle = progress * arcRadians
-            // Subtle natural vertical bobbing during human walking
-            let yOffset = 0.08 * sin(progress * 4.0 * .pi)
-            let pos = orbitCenter + simd_float3(
+            let verticalBobbing = Constants.verticalBobAmplitudeMeters * sin(progress * 4.0 * .pi)
+            let position = orbitCenter + simd_float3(
                 radiusMeters * cos(angle),
-                yOffset,
+                verticalBobbing,
                 radiusMeters * sin(angle)
             )
-            let multipathPenalty = (includeMultipathDips && idx > 0 && idx.isMultiple(of: 12)) ? -5.0 : 0.0
+
+            let isMultipathDip = includeMultipathDips && index > 0 && index.isMultiple(of: Constants.multipathDipIntervalSteps)
+            let multipathPenalty = isMultipathDip ? Constants.multipathDipPenaltyDBm : 0.0
+
             steps.append(
                 makeStep(
-                    at: pos,
+                    at: position,
                     yawRadians: -angle,
                     target: target,
                     timestamp: timestamp,
@@ -124,13 +139,14 @@ public enum SyntheticWalkSimulator {
                     rng: &rng
                 )
             )
-            timestamp += 0.15
+            timestamp += Constants.sampleIntervalSeconds
         }
+
         return steps
     }
 
     private static func makeStep(
-        at cameraPos: simd_float3,
+        at cameraPosition: simd_float3,
         yawRadians: Float,
         target: simd_float3,
         timestamp: TimeInterval,
@@ -140,18 +156,19 @@ public enum SyntheticWalkSimulator {
         extraBiasDBm: Double = 0.0,
         rng: inout SplitMix64
     ) -> SyntheticRadarStep {
-        let trueDistance = max(simd_distance(cameraPos, target), 0.20)
+        let trueDistance = max(simd_distance(cameraPosition, target), LogDistanceRadioModel.minimumDistanceMeters)
         let idealRSSI = LogDistanceRadioModel.expectedRSSI(
             distanceMeters: trueDistance,
             txPowerAt1m: txPowerAt1m,
             pathLossExponent: pathLossExponent
         )
-        let noise = gaussianSigmaDBm > 0 ? rng.nextGaussian(standardDeviation: gaussianSigmaDBm) : 0.0
-        let noisyRSSI = min(max(idealRSSI + noise + extraBiasDBm, -104.0), -20.0)
+        let gaussianNoise = gaussianSigmaDBm > 0 ? rng.nextGaussian(standardDeviation: gaussianSigmaDBm) : 0.0
+        let noisyRSSI = (idealRSSI + gaussianNoise + extraBiasDBm).clamped(to: Constants.realisticRSSIRangeDBm)
+
         return SyntheticRadarStep(
             sample: RSSISample(rssi: noisyRSSI, timestamp: timestamp),
-            cameraTransform: makeCameraTransform(position: cameraPos, yawRadians: yawRadians),
-            cameraPosition: cameraPos
+            cameraTransform: makeCameraTransform(position: cameraPosition, yawRadians: yawRadians),
+            cameraPosition: cameraPosition
         )
     }
 }

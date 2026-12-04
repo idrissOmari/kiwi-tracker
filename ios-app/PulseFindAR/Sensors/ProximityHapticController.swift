@@ -5,6 +5,8 @@ import SpatialRadarCore
 /// Drives warm/cold tactile pulses via `CHHapticEngine` modulated by `HapticPulseProfile`.
 @MainActor
 public final class ProximityHapticController {
+    private static let minimumPulseIntervalSeconds: Double = 0.12
+
     private var engine: CHHapticEngine?
     private var pulseLoopTask: Task<Void, Never>?
     private var currentProfile: HapticPulseProfile?
@@ -30,6 +32,8 @@ public final class ProximityHapticController {
         currentProfile = nil
     }
 
+    // MARK: - Private Haptic Engine Management
+
     private func prepareEngineIfSupported() {
         guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
         do {
@@ -50,23 +54,27 @@ public final class ProximityHapticController {
             while !Task.isCancelled {
                 guard let self, let profile = self.currentProfile else { break }
                 self.fireSingleTransient(intensity: profile.intensity, sharpness: profile.sharpness)
-                let delayNanoseconds = UInt64(max(profile.intervalSeconds, 0.12) * 1_000_000_000)
-                try? await Task.sleep(nanoseconds: delayNanoseconds)
+                let delaySeconds = max(profile.intervalSeconds, Self.minimumPulseIntervalSeconds)
+                try? await Task.sleep(for: .seconds(delaySeconds))
             }
         }
     }
 
     private func fireSingleTransient(intensity: Float, sharpness: Float) {
         guard let engine else { return }
-        let intensityParam = CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity)
-        let sharpnessParam = CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness)
-        let event = CHHapticEvent(
+
+        let parameters = [
+            CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity),
+            CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness)
+        ]
+        let transientEvent = CHHapticEvent(
             eventType: .hapticTransient,
-            parameters: [intensityParam, sharpnessParam],
+            parameters: parameters,
             relativeTime: 0
         )
+
         do {
-            let pattern = try CHHapticPattern(events: [event], parameters: [])
+            let pattern = try CHHapticPattern(events: [transientEvent], parameters: [])
             let player = try engine.makePlayer(with: pattern)
             try player.start(atTime: CHHapticTimeImmediate)
         } catch {

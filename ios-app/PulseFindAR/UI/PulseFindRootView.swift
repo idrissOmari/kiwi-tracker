@@ -27,6 +27,7 @@ public struct PulseFindRootView: View {
 public struct ActiveRadarLocalizationView: View {
     @Bindable public var viewModel: RadarSessionViewModel
     @State private var isShowingCoordinateSheet = false
+    @State private var isShowingDetailSheet = false
 
     public init(viewModel: RadarSessionViewModel) {
         self.viewModel = viewModel
@@ -34,7 +35,6 @@ public struct ActiveRadarLocalizationView: View {
 
     public var body: some View {
         ZStack {
-            // 1. Live ARKit camera + passive RealityKit 3D camera-anchored arrow
             RealityKitArrowView(
                 session: viewModel.arPoseProvider.session,
                 guidanceState: viewModel.guidanceState,
@@ -42,22 +42,13 @@ public struct ActiveRadarLocalizationView: View {
             )
             .ignoresSafeArea()
 
-            // 2. Emerald proximity tint (< 1.2 m & confidence >= 0.65)
             if viewModel.isCloseRangeFindMyReady {
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.02, green: 0.31, blue: 0.23).opacity(0.58),
-                        Color(red: 0.06, green: 0.73, blue: 0.51).opacity(0.32)
-                    ],
-                    startPoint: .bottom,
-                    endPoint: .top
-                )
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-                .transition(.opacity)
+                PulseFindTheme.emeraldProximityGradient
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
             }
 
-            // 3. Optical HUD chrome
             VStack(spacing: 0) {
                 topStatusBar
                     .padding(.horizontal, 16)
@@ -81,6 +72,12 @@ public struct ActiveRadarLocalizationView: View {
             CoordinateImportSheet(viewModel: viewModel, tracker: viewModel.selectedTracker)
                 .presentationDetents([.medium])
         }
+        .sheet(isPresented: $isShowingDetailSheet) {
+            if let activeID = viewModel.selectedTracker?.id {
+                TrackerDetailSheet(viewModel: viewModel, trackerID: activeID)
+                    .presentationDetents([.large])
+            }
+        }
     }
 
     private var topStatusBar: some View {
@@ -102,43 +99,36 @@ public struct ActiveRadarLocalizationView: View {
 
             Spacer()
 
-            Button {
+            if viewModel.selectedTracker != nil {
+                HUDCircularIconButton(
+                    systemImage: "info.circle",
+                    accessibilityLabel: "Détails du tracker"
+                ) {
+                    isShowingDetailSheet = true
+                }
+            }
+
+            HUDCircularIconButton(
+                systemImage: viewModel.targetCoordinate != nil ? "location.fill" : "location",
+                accessibilityLabel: "Position GPS externe"
+            ) {
                 isShowingCoordinateSheet = true
-            } label: {
-                Image(systemName: viewModel.targetCoordinate != nil ? "location.fill" : "location")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 40, height: 40)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .foregroundStyle(.white)
             }
-            .accessibilityLabel("Position GPS externe")
 
-            Button {
+            HUDCircularIconButton(
+                systemImage: viewModel.isSimulationRunning ? "stop.fill" : "waveform.path.ecg",
+                accessibilityLabel: "Mode démonstration",
+                isHighlighted: viewModel.isSimulationRunning
+            ) {
                 viewModel.toggleSyntheticWalkDemo()
-            } label: {
-                Image(systemName: viewModel.isSimulationRunning ? "stop.fill" : "waveform.path.ecg")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 40, height: 40)
-                    .background(
-                        viewModel.isSimulationRunning
-                            ? AnyShapeStyle(Color.orange)
-                            : AnyShapeStyle(.ultraThinMaterial),
-                        in: Circle()
-                    )
-                    .foregroundStyle(.white)
             }
-            .accessibilityLabel("Mode démonstration")
 
-            Button {
+            HUDCircularIconButton(
+                systemImage: "arrow.counterclockwise",
+                accessibilityLabel: "Réinitialiser la triangulation"
+            ) {
                 viewModel.resetRadarSession()
-            } label: {
-                Image(systemName: "arrow.counterclockwise")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 40, height: 40)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .foregroundStyle(.white)
             }
-            .accessibilityLabel("Réinitialiser la triangulation")
         }
     }
 
@@ -149,18 +139,24 @@ public struct ActiveRadarLocalizationView: View {
                 .frame(width: 8, height: 8)
             Image(systemName: viewModel.selectedTracker?.iconName ?? "tag.fill")
                 .font(.caption.weight(.semibold))
-            Text(
-                viewModel.isSimulationRunning
-                    ? "Démo : Marche simulée"
-                    : "Recherche : \(viewModel.selectedTracker?.label ?? "Tracker")"
-            )
-            .font(.caption.weight(.semibold))
-            .lineLimit(1)
+            Text(activeTrackerBannerText)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
         .background(Color.black.opacity(0.55), in: Capsule())
         .foregroundStyle(.white)
+    }
+
+    private var activeTrackerBannerText: String {
+        if viewModel.isSimulationRunning {
+            return "Démo : Marche simulée"
+        }
+        guard let tracker = viewModel.selectedTracker else {
+            return "Recherche : Tracker"
+        }
+        return "Recherche : \(tracker.label) (\(tracker.shortHardwareID))"
     }
 
     @ViewBuilder
@@ -182,7 +178,13 @@ public struct ActiveRadarLocalizationView: View {
 
         case let .arPrecisionLock(guidance):
             if case let .tracking(_, _, distanceMeters, confidence) = guidance {
-                precisionTrackingCard(distanceMeters: distanceMeters, confidence: confidence)
+                PrecisionTrackingCardView(
+                    distanceMeters: distanceMeters,
+                    confidence: confidence,
+                    smoothedRSSI: viewModel.latestSmoothedRSSI,
+                    isCloseRangeEmerald: viewModel.isCloseRangeFindMyReady,
+                    onRingInFindMyTap: { viewModel.openAppleFindMyApp() }
+                )
             } else {
                 CalibrationWalkRingView(
                     walkedMeters: 0,
@@ -198,65 +200,5 @@ public struct ActiveRadarLocalizationView: View {
                 smoothedRSSI: viewModel.latestSmoothedRSSI
             )
         }
-    }
-
-    private func precisionTrackingCard(distanceMeters: Float, confidence: Float) -> some View {
-        let isEmerald = viewModel.isCloseRangeFindMyReady
-        return VStack(spacing: 16) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(String(format: "%.1f", distanceMeters))
-                    .font(.system(size: 68, weight: .bold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(.white)
-                Text("m")
-                    .font(.system(size: 28, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Color.white.opacity(0.8))
-            }
-
-            Text(isEmerald ? "Tracker tout proche — déclenchez la sonnerie finale" : "Suivez la flèche 3D tout en avançant")
-                .font(.headline)
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
-
-            HStack(spacing: 14) {
-                Label(
-                    String(format: "Confiance %.0f %%", confidence * 100),
-                    systemImage: "scope"
-                )
-                if let rssi = viewModel.latestSmoothedRSSI {
-                    Label(String(format: "%.0f dBm", rssi), systemImage: "dot.radiowaves.left.and.right")
-                }
-            }
-            .font(.footnote.monospacedDigit())
-            .foregroundStyle(Color.white.opacity(0.78))
-
-            if isEmerald {
-                Button {
-                    viewModel.openAppleFindMyApp()
-                } label: {
-                    Label("Faire sonner dans Localiser (80 dB)", systemImage: "speaker.wave.3.fill")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 15)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .foregroundStyle(Color(red: 0.02, green: 0.37, blue: 0.27))
-                }
-                .padding(.top, 4)
-            }
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity)
-        .background(
-            isEmerald
-                ? AnyShapeStyle(Color(red: 0.04, green: 0.44, blue: 0.32).opacity(0.88))
-                : AnyShapeStyle(.ultraThinMaterial),
-            in: RoundedRectangle(cornerRadius: 28, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .strokeBorder(
-                    isEmerald ? Color.white.opacity(0.45) : Color.white.opacity(0.14),
-                    lineWidth: 1.2
-                )
-        )
     }
 }
