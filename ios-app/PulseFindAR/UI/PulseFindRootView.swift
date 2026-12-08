@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Root router organizing the 3-step experience:
 /// - Home (`TrackerHomeView`): 1. Appairer -> 2. Choisir -> 3. Cliquer sur "Localiser"
-/// - Active Camera Radar (`ActiveRadarLocalizationView`): ARKit camera + 3D guiding arrow
+/// - Active Camera Radar (`ActiveRadarLocalizationView`): ARKit camera + 360° Compass Arrow HUD
 public struct PulseFindRootView: View {
     @State private var viewModel = RadarSessionViewModel()
 
@@ -23,7 +23,7 @@ public struct PulseFindRootView: View {
     }
 }
 
-/// Step 3 Full-Screen AR Camera & 3D Arrow Localization View.
+/// Step 3 Full-Screen AR Camera & 360° Compass Arrow Localization View.
 public struct ActiveRadarLocalizationView: View {
     @Bindable public var viewModel: RadarSessionViewModel
     @State private var isShowingCoordinateSheet = false
@@ -35,13 +35,11 @@ public struct ActiveRadarLocalizationView: View {
 
     public var body: some View {
         ZStack {
-            RealityKitArrowView(
-                session: viewModel.arPoseProvider.session,
-                guidanceState: viewModel.guidanceState,
-                isCloseRangeEmerald: viewModel.isCloseRangeFindMyReady
-            )
-            .ignoresSafeArea()
+            // 1. Clean live ARKit camera feed (no boxy 3D "tag")
+            RealityKitArrowView(session: viewModel.arPoseProvider.session)
+                .ignoresSafeArea()
 
+            // 2. Emerald proximity tint (< 1.2 m & confidence >= 0.65)
             if viewModel.isCloseRangeFindMyReady {
                 PulseFindTheme.emeraldProximityGradient
                     .ignoresSafeArea()
@@ -49,6 +47,7 @@ public struct ActiveRadarLocalizationView: View {
                     .transition(.opacity)
             }
 
+            // 3. Optical HUD: Top bar + Center 360° Compass Arrow + Bottom Distance Card
             VStack(spacing: 0) {
                 topStatusBar
                     .padding(.horizontal, 16)
@@ -56,6 +55,18 @@ public struct ActiveRadarLocalizationView: View {
 
                 activeTrackerPill
                     .padding(.top, 10)
+
+                Spacer()
+
+                // Center Compass Arrow (strictly hidden during Calibration Walk < 1.5 m)
+                if case let .arPrecisionLock(guidance) = viewModel.trackingMode,
+                   case let .tracking(directionInCameraSpace, _, _, _) = guidance {
+                    CompassArrowDialView(
+                        directionInCameraSpace: directionInCameraSpace,
+                        isCloseRangeEmerald: viewModel.isCloseRangeFindMyReady
+                    )
+                    .transition(.scale.combined(with: .opacity))
+                }
 
                 Spacer()
 
@@ -182,6 +193,7 @@ public struct ActiveRadarLocalizationView: View {
                     distanceMeters: distanceMeters,
                     confidence: confidence,
                     smoothedRSSI: viewModel.latestSmoothedRSSI,
+                    rssiTrendDBm: viewModel.rssiTrendDBm,
                     isCloseRangeEmerald: viewModel.isCloseRangeFindMyReady,
                     onRingInFindMyTap: { viewModel.openAppleFindMyApp() }
                 )

@@ -2,7 +2,7 @@ import Foundation
 import simd
 
 /// 3D Sequential Monte-Carlo (Particle Filter) engine estimating a BLE emitter's world position
-/// by fusing smoothed RSSI measurements with 6DoF ARKit camera poses.
+/// by fusing live smoothed RSSI measurements with 6DoF ARKit camera poses.
 public actor TrilaterationEngine {
     private struct Particle: Sendable {
         var position: simd_float3
@@ -21,12 +21,17 @@ public actor TrilaterationEngine {
         static let seedingRadiusRangeMeters: ClosedRange<Float> = 0.4...14.0
         static let seedingVerticalRangeMeters: ClosedRange<Float> = -1.4...1.8
 
-        static let minimumAnchorSpacingMeters: Float = 0.25
+        static let minimumAnchorSpacingMeters: Float = 0.20
         static let maxTrajectoryAnchors: Int = 40
 
-        static let effectiveSampleRatioThreshold: Double = 0.5
+        static let effectiveSampleRatioThreshold: Double = 0.50
+        static let explorerParticleFraction: Double = 0.06
+        static let movedTargetMismatchThresholdDBm: Double = 8.5
+        static let consecutiveMismatchesBeforeRelock: Int = 3
+        static let relockInjectionFraction: Double = 0.55
+
         static let minimumParticleLikelihood: Double = 1e-12
-        static let horizontalResampleJitterMeters: ClosedRange<Float> = -0.08...0.08
+        static let horizontalResampleJitterMeters: ClosedRange<Float> = -0.09...0.09
         static let verticalResampleJitterMeters: ClosedRange<Float> = -0.05...0.05
 
         static let forwardCameraAxis = simd_float3(0, 0, -1)
@@ -43,6 +48,10 @@ public actor TrilaterationEngine {
     private var kalman = KalmanFilter1D()
     private var anchorPoints: [simd_float3] = []
     private var lastCameraPosition: simd_float3?
+    private var lastValidEstimate: (centroid: simd_float3, confidence: Float, liveRadioDistance: Float)?
+    private var consecutiveResidualMismatches: Int = 0
+    private var slowRSSIBaseline: Double?
+    private var latestRSSITrend: Double = 0.0
     private var seededRNG: SplitMix64?
 
     public init(
@@ -67,11 +76,60 @@ public actor TrilaterationEngine {
         kalman.reset()
         anchorPoints.removeAll(keepingCapacity: true)
         lastCameraPosition = nil
+        lastValidEstimate = nil
+        consecutiveResidualMismatches = 0
+        slowRSSIBaseline = nil
+        latestRSSITrend = 0.0
         seededRNG = initialSeed.map { SplitMix64(seed: $0) }
     }
 
     public func currentSmoothedRSSI() -> Double? {
         kalman.currentEstimate
+    }
+
+    /// Positive when the live signal is getting stronger (approaching), negative when getting weaker.
+    public func currentRSSITrendDBm() -> Double {
+        latestRSSITrend
+    }
+
+    /// Reprojects the latest 3D world estimate into the current 6DoF camera frame at 15 Hz
+    /// so the compass arrow rotates smoothly in real time even between BLE packets.
+    public func reproject(cameraTransform: simd_float4x4) -> RadarGuidanceState {
+        let cameraPosition = Self.extractPosition(from: cameraTransform)
+        _ = recordCameraMovement(to: cameraPosition)
+
+        guard !particles.isEmpty else {
+            return .awaitingSignal
+        }
+
+        let walkedBaseline = maxTrajectorySpan()
+        guard let estimate = lastValidEstimate,
+              walkedBaseline >= Constants.requiredBaselineMeters,
+              estimate.confidence >= Constants.minimumConfidenceForLock else {
+            return .calibratingWalk(
+                walkedMeters: min(walkedBaseline, Constants.requiredBaselineMeters),
+                requiredMeters: Constants.requiredBaselineMeters
+            )
+        }
+
+        let geometricDistance = simd_distance(cameraPosition, estimate.centroid)
+        let fusedDistance = Self.fuseDistance(
+            geometricDistance: geometricDistance,
+            liveRadioDistance: estimate.liveRadioDistance,
+            smoothedRSSI: kalman.currentEstimate,
+            txPowerAt1m: txPowerAt1m,
+            pathLossExponent: pathLossExponent
+        )
+
+        return .tracking(
+            directionInCameraSpace: Self.projectDirectionIntoCameraSpace(
+                worldTarget: estimate.centroid,
+                cameraTransform: cameraTransform
+            ),
+            worldEstimate: estimate.centroid,
+            distanceMeters: fusedDistance,
+            confidence: estimate.confidence
+        )
     }
 
     public func ingest(
@@ -83,19 +141,32 @@ public actor TrilaterationEngine {
         }
 
         let cameraPosition = Self.extractPosition(from: cameraTransform)
-        if particles.isEmpty {
-            seedParticles(around: cameraPosition)
-        }
-
         let cameraStepMeters = recordCameraMovement(to: cameraPosition)
         let smoothedRSSI = kalman.update(measurement: sample.rssi, cameraStepMeters: cameraStepMeters)
+        updateSignalTrend(with: smoothedRSSI)
+
+        let liveRadioDistance = LogDistanceRadioModel.estimatedDistanceMeters(
+            smoothedRSSI: smoothedRSSI,
+            txPowerAt1m: txPowerAt1m,
+            pathLossExponent: pathLossExponent
+        )
+
+        if particles.isEmpty {
+            seedParticles(around: cameraPosition, hintRadiusMeters: liveRadioDistance)
+        }
 
         updateParticleWeights(smoothedRSSI: smoothedRSSI, cameraPosition: cameraPosition)
-        resampleIfNeeded()
+        recoverIfTrackerMoved(
+            smoothedRSSI: smoothedRSSI,
+            liveRadioDistance: liveRadioDistance,
+            cameraPosition: cameraPosition
+        )
+        resampleIfNeeded(around: cameraPosition, liveRadioDistance: liveRadioDistance)
 
-        let (centroid, spreadMeters) = computeCentroidAndSpread()
+        let (centroid, spreadMeters) = computeDominantCentroidAndSpread(cameraPosition: cameraPosition)
         let walkedBaseline = maxTrajectorySpan()
         let confidence = Self.normalizedConfidence(forSpread: spreadMeters)
+        lastValidEstimate = (centroid, confidence, liveRadioDistance)
 
         guard walkedBaseline >= Constants.requiredBaselineMeters,
               confidence >= Constants.minimumConfidenceForLock else {
@@ -105,15 +176,99 @@ public actor TrilaterationEngine {
             )
         }
 
+        let geometricDistance = simd_distance(cameraPosition, centroid)
+        let fusedDistance = Self.fuseDistance(
+            geometricDistance: geometricDistance,
+            liveRadioDistance: liveRadioDistance,
+            smoothedRSSI: smoothedRSSI,
+            txPowerAt1m: txPowerAt1m,
+            pathLossExponent: pathLossExponent
+        )
+
         return .tracking(
             directionInCameraSpace: Self.projectDirectionIntoCameraSpace(
                 worldTarget: centroid,
                 cameraTransform: cameraTransform
             ),
             worldEstimate: centroid,
-            distanceMeters: simd_distance(cameraPosition, centroid),
+            distanceMeters: fusedDistance,
             confidence: confidence
         )
+    }
+
+    // MARK: - Live Signal Adaptation & Anti-Stale-Lock
+
+    private func updateSignalTrend(with smoothedRSSI: Double) {
+        if let baseline = slowRSSIBaseline {
+            let updatedBaseline = baseline * 0.82 + smoothedRSSI * 0.18
+            latestRSSITrend = smoothedRSSI - updatedBaseline
+            slowRSSIBaseline = updatedBaseline
+        } else {
+            slowRSSIBaseline = smoothedRSSI
+            latestRSSITrend = 0.0
+        }
+    }
+
+    private static func fuseDistance(
+        geometricDistance: Float,
+        liveRadioDistance: Float,
+        smoothedRSSI: Double?,
+        txPowerAt1m: Double,
+        pathLossExponent: Double
+    ) -> Float {
+        guard let smoothedRSSI else { return geometricDistance }
+        let expectedAtGeometry = LogDistanceRadioModel.expectedRSSI(
+            distanceMeters: geometricDistance,
+            txPowerAt1m: txPowerAt1m,
+            pathLossExponent: pathLossExponent
+        )
+        let mismatch = abs(smoothedRSSI - expectedAtGeometry)
+        if mismatch > 6.5 {
+            // Live signal strongly disagrees with old geometry (e.g. tracker moved in user's hand) -> trust live signal
+            return 0.20 * geometricDistance + 0.80 * liveRadioDistance
+        }
+        return 0.72 * geometricDistance + 0.28 * liveRadioDistance
+    }
+
+    /// Detects when the real emitted RSSI diverges from the current particle centroid (e.g. tracker moved)
+    /// and injects fresh particles onto the live RSSI shell around the current camera position.
+    private func recoverIfTrackerMoved(
+        smoothedRSSI: Double,
+        liveRadioDistance: Float,
+        cameraPosition: simd_float3
+    ) {
+        let (currentCentroid, _) = computeDominantCentroidAndSpread(cameraPosition: cameraPosition)
+        let currentDist = simd_distance(cameraPosition, currentCentroid)
+        let expectedRSSI = LogDistanceRadioModel.expectedRSSI(
+            distanceMeters: currentDist,
+            txPowerAt1m: txPowerAt1m,
+            pathLossExponent: pathLossExponent
+        )
+
+        if abs(smoothedRSSI - expectedRSSI) > Constants.movedTargetMismatchThresholdDBm {
+            consecutiveResidualMismatches += 1
+        } else {
+            consecutiveResidualMismatches = 0
+        }
+
+        guard consecutiveResidualMismatches >= Constants.consecutiveMismatchesBeforeRelock else {
+            return
+        }
+        consecutiveResidualMismatches = 0
+
+        let injectionCount = max(Int(Double(particleCount) * Constants.relockInjectionFraction), 16)
+        let uniformWeight = 1.0 / Double(particleCount)
+
+        for i in 0..<particleCount {
+            if i < injectionCount {
+                particles[i] = Particle(
+                    position: sampleShellPosition(around: cameraPosition, targetRadius: liveRadioDistance),
+                    weight: uniformWeight
+                )
+            } else {
+                particles[i].weight = uniformWeight
+            }
+        }
     }
 
     // MARK: - Trajectory & Geometry Helpers
@@ -170,9 +325,25 @@ public actor TrilaterationEngine {
 
     // MARK: - Particle Filter Steps
 
-    private func seedParticles(around origin: simd_float3) {
+    private func sampleShellPosition(around origin: simd_float3, targetRadius: Float) -> simd_float3 {
+        let clampedTarget = min(max(targetRadius, 0.35), 12.0)
+        let scale = randomFloat(in: 0.70...1.35)
+        let radius = min(max(clampedTarget * scale, 0.25), 14.0)
+        let azimuth = randomFloat(in: 0...(2.0 * .pi))
+        let verticalOffset = randomFloat(in: -0.9...1.1)
+        return origin + simd_float3(radius * cos(azimuth), verticalOffset, radius * sin(azimuth))
+    }
+
+    private func seedParticles(around origin: simd_float3, hintRadiusMeters: Float) {
         let uniformWeight = 1.0 / Double(particleCount)
-        particles = (0..<particleCount).map { _ in
+        let guidedCount = Int(Double(particleCount) * 0.65)
+        particles = (0..<particleCount).map { index in
+            if index < guidedCount {
+                return Particle(
+                    position: sampleShellPosition(around: origin, targetRadius: hintRadiusMeters),
+                    weight: uniformWeight
+                )
+            }
             let radius = randomFloat(in: Constants.seedingRadiusRangeMeters)
             let azimuth = randomFloat(in: 0...(2.0 * .pi))
             let verticalOffset = randomFloat(in: Constants.seedingVerticalRangeMeters)
@@ -199,7 +370,12 @@ public actor TrilaterationEngine {
         }
 
         guard totalWeight > 0 else {
-            seedParticles(around: cameraPosition)
+            let fallbackDist = LogDistanceRadioModel.estimatedDistanceMeters(
+                smoothedRSSI: smoothedRSSI,
+                txPowerAt1m: txPowerAt1m,
+                pathLossExponent: pathLossExponent
+            )
+            seedParticles(around: cameraPosition, hintRadiusMeters: fallbackDist)
             return
         }
 
@@ -208,23 +384,31 @@ public actor TrilaterationEngine {
         }
     }
 
-    /// Low-variance systematic resampling triggered when effective sample size drops below 50%.
-    private func resampleIfNeeded() {
+    /// Low-variance systematic resampling with 8% live-shell explorer injection to prevent particle collapse.
+    private func resampleIfNeeded(around cameraPosition: simd_float3, liveRadioDistance: Float) {
         let weightSquaresSum = particles.reduce(0.0) { $0 + ($1.weight * $1.weight) }
         let effectiveSampleSize = 1.0 / max(weightSquaresSum, Constants.minimumParticleLikelihood)
         guard effectiveSampleSize < Double(particleCount) * Constants.effectiveSampleRatioThreshold else {
             return
         }
 
-        var resampled: [Particle] = []
-        resampled.reserveCapacity(particleCount)
+        let explorerCount = max(Int(Double(particleCount) * Constants.explorerParticleFraction), 8)
+        let resampledCount = max(particleCount - explorerCount, 1)
 
-        let step = 1.0 / Double(particleCount)
+        var nextParticles: [Particle] = []
+        nextParticles.reserveCapacity(particleCount)
+
+        let explorerWeightShare = 0.02
+        let mainWeightShare = 1.0 - explorerWeightShare
+        let resampledParticleWeight = mainWeightShare / Double(resampledCount)
+        let explorerParticleWeight = explorerWeightShare / Double(explorerCount)
+
+        let step = 1.0 / Double(resampledCount)
         let start = randomDouble(in: 0..<step)
         var cumulativeWeight = particles[0].weight
         var sourceIndex = 0
 
-        for slot in 0..<particleCount {
+        for slot in 0..<resampledCount {
             let targetWeight = start + Double(slot) * step
             while targetWeight > cumulativeWeight && sourceIndex < (particleCount - 1) {
                 sourceIndex += 1
@@ -236,25 +420,67 @@ public actor TrilaterationEngine {
                 randomFloat(in: Constants.verticalResampleJitterMeters),
                 randomFloat(in: Constants.horizontalResampleJitterMeters)
             )
-            resampled.append(
+            nextParticles.append(
                 Particle(
                     position: particles[sourceIndex].position + jitter,
-                    weight: step
+                    weight: resampledParticleWeight
                 )
             )
         }
 
-        particles = resampled
+        for _ in 0..<explorerCount {
+            nextParticles.append(
+                Particle(
+                    position: sampleShellPosition(around: cameraPosition, targetRadius: liveRadioDistance),
+                    weight: explorerParticleWeight
+                )
+            )
+        }
+
+        particles = nextParticles
     }
 
-    private func computeCentroidAndSpread() -> (centroid: simd_float3, spreadMeters: Float) {
-        let centroid = particles.reduce(simd_float3.zero) { partial, particle in
+    /// Computes global spread for honest confidence gating, while selecting the dominant directional hemisphere
+    /// around `cameraPosition` if opposite sides of a shell would otherwise cancel toward the origin.
+    private func computeDominantCentroidAndSpread(cameraPosition: simd_float3) -> (centroid: simd_float3, spreadMeters: Float) {
+        let globalMean = particles.reduce(simd_float3.zero) { partial, particle in
             partial + particle.position * Float(particle.weight)
         }
         let weightedVariance = particles.reduce(Float.zero) { partial, particle in
-            partial + simd_distance_squared(particle.position, centroid) * Float(particle.weight)
+            partial + simd_distance_squared(particle.position, globalMean) * Float(particle.weight)
         }
-        return (centroid, sqrt(weightedVariance))
+        let spreadMeters = sqrt(weightedVariance)
+
+        // Once the cloud is unimodal (spread < 2.8 m), globalMean is unbiased and exact
+        if spreadMeters < 2.8 {
+            return (globalMean, spreadMeters)
+        }
+
+        // When spread is still wide (symmetric shell), select the dominant hemisphere so opposite sides don't cancel to origin
+        guard let peakParticle = particles.max(by: { $0.weight < $1.weight }) else {
+            return (globalMean, spreadMeters)
+        }
+        let peakVec = peakParticle.position - cameraPosition
+        guard simd_length(peakVec) > 0.05 else {
+            return (globalMean, spreadMeters)
+        }
+        let peakDir = simd_normalize(peakVec)
+
+        var hemisphereSum = simd_float3.zero
+        var hemisphereWeight: Double = 0.0
+        for particle in particles {
+            let rel = particle.position - cameraPosition
+            if simd_dot(rel, peakDir) >= 0 {
+                hemisphereSum += particle.position * Float(particle.weight)
+                hemisphereWeight += particle.weight
+            }
+        }
+
+        guard hemisphereWeight > 0.35 else {
+            return (globalMean, spreadMeters)
+        }
+        let dominantCentroid = hemisphereSum / Float(hemisphereWeight)
+        return (dominantCentroid, spreadMeters)
     }
 
     // MARK: - Random Sampling

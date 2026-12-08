@@ -6,8 +6,8 @@ import simd
 
 /// Main UI coordinator managing:
 /// 1. Multi-tracker pairing & catalog persistence (`TrackerCatalog`)
-/// 2. Tracker selection
-/// 3. Active ARKit + BLE + GPS localization session when the user taps "Localiser"
+/// 2. Tracker selection & detailed inspection
+/// 3. Real-time ARKit 15 Hz reprojection + live BLE signal fusion when the user taps "Localiser"
 @Observable
 @MainActor
 public final class RadarSessionViewModel {
@@ -45,6 +45,7 @@ public final class RadarSessionViewModel {
     private var handoffMachine = HybridTrackingStateMachine()
 
     private var bleTask: Task<Void, Never>?
+    private var poseTask: Task<Void, Never>?
     private var gpsTask: Task<Void, Never>?
     private var enrollmentTask: Task<Void, Never>?
     private var simulationTask: Task<Void, Never>?
@@ -60,6 +61,7 @@ public final class RadarSessionViewModel {
     public private(set) var guidanceState: RadarGuidanceState = .awaitingSignal
     public private(set) var trackingMode: TrackingMode = Constants.defaultCalibrationTrackingMode
     public private(set) var latestSmoothedRSSI: Double?
+    public private(set) var rssiTrendDBm: Double = 0.0
     public private(set) var enrollmentStatus: ProximityEnrollmentStatus = .waitingForCloseProximity(closestCandidate: nil)
     public private(set) var isSimulationRunning: Bool = false
     public var importErrorMessage: String?
@@ -168,14 +170,17 @@ public final class RadarSessionViewModel {
         guard let activeTracker = selectedTracker else { return }
         stopSimulation()
 
+        // Always create a brand-new TrilaterationEngine with zero spatial memory of initial pairing
         engine = Self.makeEngine(for: activeTracker)
         handoffMachine = HybridTrackingStateMachine()
         guidanceState = .awaitingSignal
         latestSmoothedRSSI = nil
+        rssiTrendDBm = 0.0
         trackingMode = Constants.defaultCalibrationTrackingMode
         isLocatingActive = true
 
         arPoseProvider.startWorldTracking(resetAnchors: true)
+        startPoseReprojectionPipeline()
         startBLEPipeline()
         startGPSPipeline()
     }
@@ -196,11 +201,14 @@ public final class RadarSessionViewModel {
         isLocatingActive = false
         guidanceState = .awaitingSignal
         latestSmoothedRSSI = nil
+        rssiTrendDBm = 0.0
     }
 
     public func stopAllSensors() {
         bleTask?.cancel()
         bleTask = nil
+        poseTask?.cancel()
+        poseTask = nil
         gpsTask?.cancel()
         gpsTask = nil
         enrollmentTask?.cancel()
@@ -219,8 +227,11 @@ public final class RadarSessionViewModel {
             handoffMachine = HybridTrackingStateMachine()
             guidanceState = .awaitingSignal
             latestSmoothedRSSI = nil
+            rssiTrendDBm = 0.0
+            trackingMode = Constants.defaultCalibrationTrackingMode
             haptics.stop()
             arPoseProvider.startWorldTracking(resetAnchors: true)
+            startPoseReprojectionPipeline()
         }
     }
 
@@ -263,11 +274,11 @@ public final class RadarSessionViewModel {
 
     // MARK: - Synthetic Indoor Walk Demo
 
-    /// Runs a synthetic indoor L-walk converging down to `< 1.0 m` so the full UI can be verified without walking.
     public func toggleSyntheticWalkDemo() {
         if isSimulationRunning {
             stopSimulation()
             if selectedTracker != nil {
+                startPoseReprojectionPipeline()
                 startBLEPipeline()
             }
             return
@@ -275,6 +286,8 @@ public final class RadarSessionViewModel {
 
         bleTask?.cancel()
         bleTask = nil
+        poseTask?.cancel()
+        poseTask = nil
         bleScanner.stopAll()
         isSimulationRunning = true
 
@@ -300,6 +313,8 @@ public final class RadarSessionViewModel {
                     cameraTransform: step.cameraTransform
                 )
                 let smoothedRSSI = await self.engine.currentSmoothedRSSI() ?? step.sample.rssi
+                let trend = await self.engine.currentRSSITrendDBm()
+                self.rssiTrendDBm = trend
                 self.applyDomainUpdate(
                     guidance: nextGuidance,
                     smoothedRSSI: smoothedRSSI,
@@ -319,6 +334,27 @@ public final class RadarSessionViewModel {
         isSimulationRunning = false
     }
 
+    /// Reprojects the estimated tracker location into camera space at 15 Hz so the compass arrow
+    /// rotates smoothly in real time as the user turns or walks with their iPhone.
+    private func startPoseReprojectionPipeline() {
+        poseTask?.cancel()
+        poseTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for await pose in self.arPoseProvider.poseStream() {
+                if Task.isCancelled || self.isSimulationRunning { break }
+                let reprojected = await self.engine.reproject(cameraTransform: pose)
+                guard reprojected != .awaitingSignal else { continue }
+                if let smoothed = self.latestSmoothedRSSI {
+                    self.applyDomainUpdate(
+                        guidance: reprojected,
+                        smoothedRSSI: smoothed,
+                        timestamp: ProcessInfo.processInfo.systemUptime
+                    )
+                }
+            }
+        }
+    }
+
     private func startBLEPipeline() {
         bleTask?.cancel()
         guard let activeTracker = selectedTracker else { return }
@@ -336,12 +372,23 @@ public final class RadarSessionViewModel {
                 if Task.isCancelled { break }
                 self.persistRotatedFingerprintIfNeeded(tracked.updatedFingerprint)
 
-                let cameraTransform = await self.arPoseProvider.poseStore.read()
+                let resolvedTransform: simd_float4x4
+                if let liveTransform = await self.arPoseProvider.poseStore.read() {
+                    resolvedTransform = liveTransform
+                } else if !self.arPoseProvider.isWorldTrackingSupported {
+                    resolvedTransform = matrix_identity_float4x4
+                } else {
+                    // Wait until ARKit finishes initializing its world coordinate origin (~0.3s)
+                    continue
+                }
+
                 let nextGuidance = await self.engine.ingest(
                     sample: tracked.sample,
-                    cameraTransform: cameraTransform
+                    cameraTransform: resolvedTransform
                 )
                 let smoothedRSSI = await self.engine.currentSmoothedRSSI() ?? tracked.sample.rssi
+                let trend = await self.engine.currentRSSITrendDBm()
+                self.rssiTrendDBm = trend
                 self.applyDomainUpdate(
                     guidance: nextGuidance,
                     smoothedRSSI: smoothedRSSI,

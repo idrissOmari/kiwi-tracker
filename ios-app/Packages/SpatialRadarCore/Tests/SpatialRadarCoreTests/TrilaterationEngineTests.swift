@@ -155,4 +155,92 @@ struct TrilaterationEngineTests {
         #expect(closeProfile.intervalSeconds == 0.12)
         #expect(closeProfile.isCloseRangeFindMyReady)
     }
+
+    @Test("Unlocks from initial position and follows live emitted signal when tracker is moved")
+    func tracksMovedTrackerByFollowingLiveEmittedSignal() async {
+        let initialSpot = simd_float3(0.4, 0.0, -0.4)
+        let movedSpot = simd_float3(-3.0, 0.0, 2.5)
+        let engine = TrilaterationEngine(randomSeed: 0x4242_9999)
+
+        // Phase 1: Tracker starts near origin; user walks L-path and locks onto initialSpot
+        let phase1 = SyntheticWalkSimulator.generateLWalk(
+            origin: .zero,
+            target: initialSpot,
+            firstLegMeters: 1.8,
+            secondLegMeters: 1.5,
+            stepSizeMeters: 0.10,
+            gaussianSigmaDBm: 1.5,
+            seed: 0x1111
+        )
+        for step in phase1 {
+            _ = await engine.ingest(sample: step.sample, cameraTransform: step.cameraTransform)
+        }
+
+        // Phase 2: Tracker is physically moved far away to movedSpot (-3.0, 0.0, 2.5)!
+        // User walks around (-1.0, 0, 1.0) listening to the LIVE signal from movedSpot.
+        let phase2 = SyntheticWalkSimulator.generateCircularWalk(
+            orbitCenter: simd_float3(-1.0, 0, 0.8),
+            radiusMeters: 2.2,
+            arcRadians: 1.5 * .pi,
+            sampleCount: 55,
+            target: movedSpot,
+            gaussianSigmaDBm: 2.0,
+            includeMultipathDips: false,
+            seed: 0x2222
+        )
+        var latestState: RadarGuidanceState = .awaitingSignal
+        for step in phase2 {
+            latestState = await engine.ingest(sample: step.sample, cameraTransform: step.cameraTransform)
+        }
+
+        guard case let .tracking(_, worldEstimate, _, _) = latestState else {
+            Issue.record("Expected .tracking after re-converging on moved tracker, got \(latestState)")
+            return
+        }
+
+        let distanceToMovedTarget = simd_distance(worldEstimate, movedSpot)
+        let distanceToStaleInitial = simd_distance(worldEstimate, initialSpot)
+        #expect(distanceToMovedTarget < 1.8, "Expected engine to follow live signal to movedSpot, error=\(distanceToMovedTarget)m")
+        #expect(distanceToMovedTarget < distanceToStaleInitial)
+    }
+
+    @Test("Reprojects compass arrow direction immediately at 15 Hz when iPhone rotates without waiting for BLE")
+    func reprojectsCompassDirectionInRealTimeWhenCameraRotates() async {
+        let target = simd_float3(3.0, 0.0, -2.5)
+        let engine = TrilaterationEngine(randomSeed: 0x7788)
+
+        let walk = SyntheticWalkSimulator.generateLWalk(
+            origin: .zero,
+            target: target,
+            firstLegMeters: 2.0,
+            secondLegMeters: 2.0,
+            stepSizeMeters: 0.08,
+            gaussianSigmaDBm: 2.0,
+            seed: 0x3344
+        )
+        for step in walk {
+            _ = await engine.ingest(sample: step.sample, cameraTransform: step.cameraTransform)
+        }
+
+        let camPos = simd_float3(2.0, 0, -2.0)
+        let facingNorth = await engine.reproject(
+            cameraTransform: SyntheticWalkSimulator.makeCameraTransform(position: camPos, yawRadians: 0)
+        )
+        let facingWest = await engine.reproject(
+            cameraTransform: SyntheticWalkSimulator.makeCameraTransform(position: camPos, yawRadians: .pi / 2.0)
+        )
+
+        guard case let .tracking(dirNorth, _, _, _) = facingNorth,
+              case let .tracking(dirWest, _, _, _) = facingWest else {
+            Issue.record("Expected .tracking on both camera orientations")
+            return
+        }
+
+        // Rotating the iPhone 90 degrees left must rotate the camera-space vector by ~90 degrees immediately
+        let dotProduct = simd_dot(
+            simd_normalize(simd_float2(dirNorth.x, dirNorth.z)),
+            simd_normalize(simd_float2(dirWest.x, dirWest.z))
+        )
+        #expect(abs(dotProduct) < 0.25, "Expected ~90° horizontal rotation in camera space, dot=\(dotProduct)")
+    }
 }

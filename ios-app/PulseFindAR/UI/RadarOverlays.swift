@@ -1,5 +1,151 @@
 import SpatialRadarCore
 import SwiftUI
+import simd
+
+// MARK: - 360° Compass Arrow Dial (Replaces the boxy 3D tag)
+
+/// Sculpted compass arrow needle shape pointing straight up at 0° (`12h`).
+private struct CompassNeedleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let midX = rect.midX
+
+        var path = Path()
+        // Sharp tip at top center
+        path.move(to: CGPoint(x: midX, y: rect.minY))
+        // Right wing
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + h * 0.72))
+        // Inner right notch
+        path.addLine(to: CGPoint(x: midX + w * 0.16, y: rect.minY + h * 0.58))
+        // Right tail base
+        path.addLine(to: CGPoint(x: midX + w * 0.16, y: rect.maxY))
+        // Tail center chevron notch
+        path.addLine(to: CGPoint(x: midX, y: rect.minY + h * 0.88))
+        // Left tail base
+        path.addLine(to: CGPoint(x: midX - w * 0.16, y: rect.maxY))
+        // Inner left notch
+        path.addLine(to: CGPoint(x: midX - w * 0.16, y: rect.minY + h * 0.58))
+        // Left wing
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + h * 0.72))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Center-screen Apple Find My-style Compass Dial + Rotating Arrow oriented continuously toward the tracker.
+public struct CompassArrowDialView: View {
+    public let directionInCameraSpace: simd_float3
+    public let isCloseRangeEmerald: Bool
+
+    @State private var continuousAngleDegrees: Double = 0.0
+
+    public init(directionInCameraSpace: simd_float3, isCloseRangeEmerald: Bool) {
+        self.directionInCameraSpace = directionInCameraSpace
+        self.isCloseRangeEmerald = isCloseRangeEmerald
+    }
+
+    /// Horizontal bearing in camera space: 0° = straight ahead (-Z), +90° = right (+X), -90° = left (-X), ±180° = behind (+Z).
+    private var targetAzimuthDegrees: Double {
+        let horizontalLen = hypot(Double(directionInCameraSpace.x), Double(directionInCameraSpace.z))
+        guard horizontalLen > 0.001 else { return 0.0 }
+        return atan2(Double(directionInCameraSpace.x), Double(-directionInCameraSpace.z)) * 180.0 / .pi
+    }
+
+    private var isAlignedAhead: Bool {
+        abs(targetAzimuthDegrees) <= 20.0
+    }
+
+    private var turnInstruction: String {
+        let angle = targetAzimuthDegrees
+        if abs(angle) <= 20.0 {
+            return "Droit devant vous"
+        } else if angle > 20.0 && angle <= 135.0 {
+            return "Tournez à droite"
+        } else if angle < -20.0 && angle >= -135.0 {
+            return "Tournez à gauche"
+        } else {
+            return "Derrière vous — demi-tour"
+        }
+    }
+
+    private var needleColor: Color {
+        if isCloseRangeEmerald {
+            return .white
+        }
+        return isAlignedAhead ? PulseFindTheme.emerald : PulseFindTheme.ionCyan
+    }
+
+    public var body: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                // Translucent compass bezel
+                Circle()
+                    .fill(.ultraThinMaterial)
+                    .frame(width: 220, height: 220)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                isAlignedAhead || isCloseRangeEmerald
+                                    ? PulseFindTheme.emerald.opacity(0.85)
+                                    : Color.white.opacity(0.22),
+                                lineWidth: isAlignedAhead ? 3 : 1.5
+                            )
+                    )
+                    .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
+
+                // 24 graduated compass degree ticks (every 15°)
+                ForEach(0..<24, id: \.self) { tick in
+                    let isCardinal = tick.isMultiple(of: 6)
+                    Rectangle()
+                        .fill(tick == 0 ? needleColor : Color.white.opacity(isCardinal ? 0.65 : 0.25))
+                        .frame(width: isCardinal ? 2.5 : 1.5, height: isCardinal ? 14 : 8)
+                        .offset(y: -94)
+                        .rotationEffect(.degrees(Double(tick) * 15.0))
+                }
+
+                // Rotating sculpted compass arrow needle
+                CompassNeedleShape()
+                    .fill(
+                        LinearGradient(
+                            colors: [needleColor, needleColor.opacity(0.78)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay(
+                        CompassNeedleShape()
+                            .stroke(Color.white.opacity(0.85), lineWidth: 1.5)
+                    )
+                    .frame(width: 68, height: 112)
+                    .shadow(color: needleColor.opacity(0.55), radius: 12)
+                    .rotationEffect(.degrees(continuousAngleDegrees))
+                    .animation(.spring(response: 0.26, dampingFraction: 0.82), value: continuousAngleDegrees)
+
+                // Compass center pivot cap
+                Circle()
+                    .fill(Color.black.opacity(0.65))
+                    .frame(width: 16, height: 16)
+                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
+            }
+
+            Text(turnInstruction)
+                .font(.subheadline.weight(.bold))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.62), in: Capsule())
+                .foregroundStyle(.white)
+        }
+        .onAppear {
+            continuousAngleDegrees = targetAzimuthDegrees
+        }
+        .onChange(of: targetAzimuthDegrees) { _, newAngle in
+            // Unwrap shortest angular delta in [-180, +180] so crossing 180° behind never spins 360° backwards
+            let delta = fmod(newAngle - continuousAngleDegrees + 540.0, 360.0) - 180.0
+            continuousAngleDegrees += delta
+        }
+    }
+}
 
 // MARK: - Calibration Walk Ring Overlay
 
@@ -25,9 +171,9 @@ public struct CalibrationWalkRingView: View {
 
     private var signalCaption: String {
         guard let rssi = smoothedRSSI else {
-            return "Recherche du signal Bluetooth du tracker..."
+            return "En attente du signal Bluetooth émis en direct par le tracker..."
         }
-        return String(format: "Signal capté (%.0f dBm) — avancez d'encore quelques pas", rssi)
+        return String(format: "Signal direct capté (%.0f dBm) — marchez pour orienter la boussole", rssi)
     }
 
     public var body: some View {
@@ -73,7 +219,7 @@ public struct CalibrationWalkRingView: View {
 
     private var instructionLabels: some View {
         VStack(spacing: 6) {
-            Text("Marchez de quelques pas pour trianguler")
+            Text("Marchez de quelques pas pour calibrer la boussole")
                 .font(.system(.headline, design: .rounded))
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
@@ -123,7 +269,7 @@ public struct GPSMacroCompassOverlay: View {
                 .font(.system(size: 48, weight: .bold, design: .rounded).monospacedDigit())
                 .foregroundStyle(.white)
 
-            Text("Approchez-vous de la zone GPS : bascule automatique vers la flèche 3D dès réception du Bluetooth (> -85 dBm).")
+            Text("Approchez-vous de la zone GPS : bascule automatique vers le signal direct Bluetooth dès réception (> -85 dBm).")
                 .font(.subheadline)
                 .foregroundStyle(Color.white.opacity(0.76))
                 .multilineTextAlignment(.center)
@@ -144,11 +290,12 @@ public struct GPSMacroCompassOverlay: View {
 
 // MARK: - Precision AR Lock HUD Card
 
-/// Bottom HUD card displayed when the 3D particle filter has converged onto the tracker.
+/// Bottom HUD card displaying live signal-fused distance, live RSSI trend, and Find My 80 dB ring button.
 public struct PrecisionTrackingCardView: View {
     public let distanceMeters: Float
     public let confidence: Float
     public let smoothedRSSI: Double?
+    public let rssiTrendDBm: Double
     public let isCloseRangeEmerald: Bool
     public let onRingInFindMyTap: () -> Void
 
@@ -156,30 +303,35 @@ public struct PrecisionTrackingCardView: View {
         distanceMeters: Float,
         confidence: Float,
         smoothedRSSI: Double?,
+        rssiTrendDBm: Double = 0.0,
         isCloseRangeEmerald: Bool,
         onRingInFindMyTap: @escaping () -> Void
     ) {
         self.distanceMeters = distanceMeters
         self.confidence = confidence
         self.smoothedRSSI = smoothedRSSI
+        self.rssiTrendDBm = rssiTrendDBm
         self.isCloseRangeEmerald = isCloseRangeEmerald
         self.onRingInFindMyTap = onRingInFindMyTap
     }
 
-    private var guidanceMessage: String {
-        isCloseRangeEmerald
-            ? "Tracker tout proche — déclenchez la sonnerie finale"
-            : "Suivez la flèche 3D tout en avançant"
+    private var liveSignalTrendLabel: (text: String, icon: String, color: Color) {
+        if rssiTrendDBm > 1.2 {
+            return ("Signal en hausse (vous approchez)", "arrow.up.right.circle.fill", .green)
+        } else if rssiTrendDBm < -1.2 {
+            return ("Signal en baisse", "arrow.down.right.circle.fill", .orange)
+        } else {
+            return ("Signal radio suivi en direct", "dot.radiowaves.left.and.right", Color.white.opacity(0.85))
+        }
     }
 
     public var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
             distanceReadout
 
-            Text(guidanceMessage)
-                .font(.headline)
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
+            Label(liveSignalTrendLabel.text, systemImage: liveSignalTrendLabel.icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isCloseRangeEmerald ? .white : liveSignalTrendLabel.color)
 
             telemetryBadges
 
@@ -187,7 +339,7 @@ public struct PrecisionTrackingCardView: View {
                 findMyRingButton
             }
         }
-        .padding(24)
+        .padding(22)
         .frame(maxWidth: .infinity)
         .background(
             isCloseRangeEmerald
@@ -207,10 +359,10 @@ public struct PrecisionTrackingCardView: View {
     private var distanceReadout: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(String(format: "%.1f", distanceMeters))
-                .font(.system(size: 68, weight: .bold, design: .rounded).monospacedDigit())
+                .font(.system(size: 62, weight: .bold, design: .rounded).monospacedDigit())
                 .foregroundStyle(.white)
             Text("m")
-                .font(.system(size: 28, weight: .semibold, design: .rounded))
+                .font(.system(size: 26, weight: .semibold, design: .rounded))
                 .foregroundStyle(Color.white.opacity(0.8))
         }
     }
@@ -222,7 +374,7 @@ public struct PrecisionTrackingCardView: View {
                 systemImage: "scope"
             )
             if let rssi = smoothedRSSI {
-                Label(String(format: "%.0f dBm", rssi), systemImage: "dot.radiowaves.left.and.right")
+                Label(String(format: "%.0f dBm", rssi), systemImage: "wave.3.right")
             }
         }
         .font(.footnote.monospacedDigit())
