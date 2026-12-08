@@ -51,9 +51,11 @@ public struct BLEAdvertisementPacket: Sendable, Equatable {
 public struct DecodedManufacturerSignature: Sendable, Equatable {
     public static let appleCompanyID: UInt16 = 0x004C
     public static let findMyOfflineFindingType: UInt8 = 0x12
+    public static let iBeaconPayloadType: UInt8 = 0x02
     public static let continuityProximityPairingType: UInt8 = 0x07
     public static let findMyNearbyActionType: UInt8 = 0x19
     public static let findMyServiceUUID = "FD44"
+    public static let dultTrackerServiceUUID = "FCB2"
 
     /// Apple Continuity sub-protocols emitted strictly by macOS / iOS / watchOS / tvOS hosts (never by a Find My tracker):
     /// 0x05 AirDrop, 0x09/0x0A AirPlay, 0x0B MagicSwitch, 0x0C Handoff, 0x0D/0x0E Hotspot, 0x0F NearbyAction, 0x10 NearbyInfo, 0x16 Tether.
@@ -64,7 +66,8 @@ public struct DecodedManufacturerSignature: Sendable, Equatable {
     private static let compatiblePayloadTypes: Set<UInt8> = [
         findMyOfflineFindingType,
         continuityProximityPairingType,
-        findMyNearbyActionType
+        findMyNearbyActionType,
+        iBeaconPayloadType
     ]
 
     public let companyID: UInt16
@@ -100,8 +103,33 @@ public enum BLEManufacturerParser {
     }
 
     /// Minimum hex character count (4 bytes = 8 hex chars) for a rotating payload to act as a unique tracker key.
-    /// Short 2-byte Find My Nearby status payloads (e.g. "0000") are shared across trackers and must not be treated as unique IDs.
     public static let minimumUniquePayloadHexLength = 8
+
+    /// Verified BLE GATT Service UUIDs used by Apple Find My Network (`FD44`), DULT Trackers (`FCB2`), Eddystone (`FEAA`), and Find Me (`1802`).
+    public static let verifiedTrackerServiceUUIDs: Set<String> = [
+        "FD44", "FCB2", "FEAA", "1802"
+    ]
+
+    /// Known non-tracker GATT services: Heart Rate (`180D` — WHOOP/fitness straps), HID (`1812`), Audio/Headphones, WHOOP 5.0 (`FD4B`).
+    public static let nonTrackerServiceUUIDs: Set<String> = [
+        "180D", "1812", "180B", "110B", "110A", "FEBE", "FDDF", "FD4B", "1816", "1818", "1826"
+    ]
+
+    /// Custom 128-bit UUID prefixes belonging to fitness wearables (WHOOP 4.0 `6108xxxx-...`, WHOOP 5.0 `FD4B0001-...`).
+    public static let nonTrackerServiceUUIDPrefixes: [String] = [
+        "6108", "FD4B0001"
+    ]
+
+    public static let nonTrackerNameKeywords: [String] = [
+        "WHOOP", "GARMIN", "FITBIT", "OURA", "POLAR", "WATCH", "AIRPODS", "BEATS",
+        "BOSE", "WH-1000", "WF-1000", "JBL", "MACBOOK", "IMAC", "IPAD", "IPHONE",
+        "KEYBOARD", "MOUSE", "HEADPHONE", "SPEAKER"
+    ]
+
+    public static let verifiedTrackerNameKeywords: [String] = [
+        "UGREEN", "FINETRACK", "FINE TRACK", "SMART FINDER", "FINDER",
+        "SMARTTAG", "CHIPOLO", "PEBBLEBEE", "EUFY", "ATUVOS", "AIRTAG", "TRACKER", "ITAG"
+    ]
 
     public static func decode(_ data: Data?) -> DecodedManufacturerSignature? {
         guard let data, data.count >= 2 else { return nil }
@@ -165,19 +193,13 @@ public enum BLEManufacturerParser {
     }
 
     public static func isFindMyCandidate(_ packet: BLEAdvertisementPacket) -> Bool {
-        if let signature = decode(packet.manufacturerData), signature.isAppleFindMyCompatible {
-            return true
-        }
-        if packet.serviceUUIDs.contains(DecodedManufacturerSignature.findMyServiceUUID) {
-            return true
-        }
-        return packet.serviceDataHex.keys.contains(DecodedManufacturerSignature.findMyServiceUUID)
+        isVerifiedTrackerSignature(packet)
     }
 
-    /// Identifies system Continuity packets sent by nearby Macs, iPhones, iPads, or Apple Watches so they are never paired as trackers.
+    /// Identifies system Continuity packets sent by nearby Macs, iPhones, iPads, or Apple Watches.
     public static func isKnownNonTrackerAppleContinuityDevice(_ packet: BLEAdvertisementPacket) -> Bool {
-        if packet.serviceUUIDs.contains(DecodedManufacturerSignature.findMyServiceUUID) ||
-           packet.serviceDataHex.keys.contains(DecodedManufacturerSignature.findMyServiceUUID) {
+        let allServices = Set(packet.serviceUUIDs).union(packet.serviceDataHex.keys)
+        if !allServices.isDisjoint(with: verifiedTrackerServiceUUIDs) {
             return false
         }
         guard let decoded = decode(packet.manufacturerData),
@@ -188,7 +210,63 @@ public enum BLEManufacturerParser {
         return DecodedManufacturerSignature.nonTrackerAppleContinuityTypes.contains(payloadType)
     }
 
+    /// Hard blacklist blocking fitness straps (WHOOP 4.0/5.0, Garmin, Fitbit, Oura, Heart Rate 180D),
+    /// headphones, HID keyboards/mice, and Apple Mac/iOS Continuity frames.
+    public static func isKnownNonTrackerDevice(_ packet: BLEAdvertisementPacket) -> Bool {
+        if isKnownNonTrackerAppleContinuityDevice(packet) {
+            return true
+        }
+
+        if let rawName = packet.localName?.uppercased(), !rawName.isEmpty {
+            if nonTrackerNameKeywords.contains(where: { rawName.contains($0) }) {
+                return true
+            }
+        }
+
+        let allServices = Set(packet.serviceUUIDs).union(packet.serviceDataHex.keys)
+        for service in allServices {
+            let upper = service.uppercased()
+            if nonTrackerServiceUUIDs.contains(upper) {
+                return true
+            }
+            if nonTrackerServiceUUIDPrefixes.contains(where: { upper.hasPrefix($0) }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Positive whitelist identifying genuine Apple Find My / DULT / UGREEN FineTrack tracker packets.
+    public static func isVerifiedTrackerSignature(_ packet: BLEAdvertisementPacket) -> Bool {
+        guard !isKnownNonTrackerDevice(packet) else {
+            return false
+        }
+
+        if let signature = decode(packet.manufacturerData), signature.isAppleFindMyCompatible {
+            return true
+        }
+
+        let allServices = Set(packet.serviceUUIDs).union(packet.serviceDataHex.keys)
+        if !allServices.isDisjoint(with: verifiedTrackerServiceUUIDs) {
+            return true
+        }
+
+        if let rawName = packet.localName?.uppercased(), !rawName.isEmpty {
+            if verifiedTrackerNameKeywords.contains(where: { rawName.contains($0) }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
     public static func describeFrame(_ packet: BLEAdvertisementPacket) -> String {
+        if isKnownNonTrackerDevice(packet),
+           let name = packet.localName, !name.isEmpty {
+            return "Accessoire ignoré « \(name) »"
+        }
+
         if let decoded = decode(packet.manufacturerData) {
             if decoded.companyID == DecodedManufacturerSignature.appleCompanyID {
                 switch decoded.payloadType {
@@ -219,23 +297,22 @@ public enum BLEManufacturerParser {
             return "Constructeur \(companyHex)"
         }
 
-        if packet.serviceUUIDs.contains(DecodedManufacturerSignature.findMyServiceUUID) ||
-           packet.serviceDataHex.keys.contains(DecodedManufacturerSignature.findMyServiceUUID) {
+        let allServices = Set(packet.serviceUUIDs).union(packet.serviceDataHex.keys)
+        if allServices.contains(DecodedManufacturerSignature.findMyServiceUUID) {
             return "Service Apple Find My (FD44)"
         }
-
+        if allServices.contains(DecodedManufacturerSignature.dultTrackerServiceUUID) {
+            return "Service Tracker DULT (FCB2)"
+        }
         if !packet.serviceUUIDs.isEmpty {
             return "Services BLE (\(packet.serviceUUIDs.joined(separator: ", ")))"
         }
-
         if !packet.serviceDataHex.isEmpty {
             return "Service Data (\(packet.serviceDataHex.keys.sorted().joined(separator: ", ")))"
         }
-
         if let name = packet.localName, !name.isEmpty {
             return "Périphérique BLE « \(name) »"
         }
-
         return "Annonce BLE Standard"
     }
 
@@ -247,17 +324,21 @@ public enum BLEManufacturerParser {
     }
 }
 
-// MARK: - Live Candidate Metadata & Reduced-Sensitivity Pairing Evaluator
+// MARK: - Live Candidate Metadata & Pairing Evaluator
 
-/// Live identification details of a close BLE candidate currently sensed during pairing.
-public struct DetectedCandidateInfo: Sendable, Equatable {
+/// Live identification details of a close BLE tracker candidate currently sensed during pairing.
+public struct DetectedCandidateInfo: Sendable, Equatable, Identifiable {
+    public var id: UUID { peripheralID }
     public let peripheralID: UUID
     public let shortID: String
     public let localName: String?
     public let companyIDHex: String?
     public let payloadTypeHex: String?
     public let rotatingPayloadHex: String?
+    public let serviceUUIDs: [String]
     public let frameDescription: String
+    public let isVerifiedTrackerSignature: Bool
+    public let latestRSSI: Double
     public let averageRSSI: Double
     public let sampleCount: Int
     public let requiredCount: Int
@@ -266,7 +347,10 @@ public struct DetectedCandidateInfo: Sendable, Equatable {
         peripheralID: UUID,
         localName: String?,
         decoded: DecodedManufacturerSignature?,
+        serviceUUIDs: [String] = [],
         frameDescription: String = "Annonce BLE",
+        isVerifiedTrackerSignature: Bool = true,
+        latestRSSI: Double? = nil,
         averageRSSI: Double,
         sampleCount: Int,
         requiredCount: Int
@@ -277,10 +361,29 @@ public struct DetectedCandidateInfo: Sendable, Equatable {
         self.companyIDHex = decoded.map { String(format: "0x%04X", $0.companyID) }
         self.payloadTypeHex = decoded?.payloadType.map { String(format: "0x%02X", $0) }
         self.rotatingPayloadHex = decoded?.rotatingPayloadHex
+        self.serviceUUIDs = serviceUUIDs
         self.frameDescription = frameDescription
+        self.isVerifiedTrackerSignature = isVerifiedTrackerSignature
+        self.latestRSSI = latestRSSI ?? averageRSSI
         self.averageRSSI = averageRSSI
         self.sampleCount = sampleCount
         self.requiredCount = requiredCount
+    }
+}
+
+public struct EnrollmentScanSnapshot: Sendable, Equatable {
+    public let candidates: [DetectedCandidateInfo]
+    public let blockedNonTrackerPacketCount: Int
+    public let ignoredUnverifiedPacketCount: Int
+
+    public init(
+        candidates: [DetectedCandidateInfo] = [],
+        blockedNonTrackerPacketCount: Int = 0,
+        ignoredUnverifiedPacketCount: Int = 0
+    ) {
+        self.candidates = candidates
+        self.blockedNonTrackerPacketCount = blockedNonTrackerPacketCount
+        self.ignoredUnverifiedPacketCount = ignoredUnverifiedPacketCount
     }
 }
 
@@ -291,11 +394,10 @@ public enum ProximityEnrollmentStatus: Sendable, Equatable {
     case enrolled(TrackerFingerprint)
 }
 
-/// Reduced-sensitivity close-contact detector:
-/// - Ignores known Mac/iPhone/Watch Continuity frames (`0x10`, `0x0C`, `0x09`, `0x05`, etc.).
-/// - Completely ignores any already-paired tracker (by peripheral UUID or unique Find My payload hex).
-/// - Completely drops any signal weaker than `strictDetectionCutoffRSSI` (default `-50 dBm`).
-/// - Requires immediate physical proximity (`> minimumProximityRSSI`, default `-42 dBm`) to lock and enroll.
+/// Tracker pairing evaluator:
+/// - Always blocks fitness straps (WHOOP 4.0/5.0, Garmin, Heart Rate `180D`), headphones, and Mac/iOS Continuity (`0x10`, `0x0C`...).
+/// - Requires a verified tracker signature (`0x004C` Find My `0x12`/`0x19`/`0x07`, `FD44`, `FCB2`, or `"UGREEN"`/`"FineTrack"`) by default.
+/// - Supports both automatic close-contact lock AND explicit user 1-tap selection (`enrollCandidate`) over a 10s window compatible with 2.0s Find My beacons.
 public struct ProximityEnrollmentEvaluator: Sendable {
     private struct RankedCandidate {
         let info: DetectedCandidateInfo
@@ -310,6 +412,11 @@ public struct ProximityEnrollmentEvaluator: Sendable {
     public let isolationMarginDBm: Double
     public let excludedPeripheralIDs: Set<UUID>
     public let excludedPayloadHexes: Set<String>
+    public var requireVerifiedTrackerSignature: Bool
+    public let manualConfirmationOnly: Bool
+
+    public private(set) var blockedNonTrackerPacketCount: Int = 0
+    public private(set) var ignoredUnverifiedPacketCount: Int = 0
 
     private var recentPackets: [BLEAdvertisementPacket] = []
 
@@ -320,7 +427,9 @@ public struct ProximityEnrollmentEvaluator: Sendable {
         windowDurationSeconds: TimeInterval = 3.0,
         isolationMarginDBm: Double = 10.0,
         excludedPeripheralIDs: Set<UUID> = [],
-        excludedPayloadHexes: Set<String> = []
+        excludedPayloadHexes: Set<String> = [],
+        requireVerifiedTrackerSignature: Bool = true,
+        manualConfirmationOnly: Bool = false
     ) {
         self.minimumProximityRSSI = minimumProximityRSSI
         self.strictDetectionCutoffRSSI = min(strictDetectionCutoffRSSI, minimumProximityRSSI)
@@ -329,10 +438,42 @@ public struct ProximityEnrollmentEvaluator: Sendable {
         self.isolationMarginDBm = isolationMarginDBm
         self.excludedPeripheralIDs = excludedPeripheralIDs
         self.excludedPayloadHexes = excludedPayloadHexes
+        self.requireVerifiedTrackerSignature = requireVerifiedTrackerSignature
+        self.manualConfirmationOnly = manualConfirmationOnly
     }
 
     public mutating func reset() {
         recentPackets.removeAll(keepingCapacity: true)
+        blockedNonTrackerPacketCount = 0
+        ignoredUnverifiedPacketCount = 0
+    }
+
+    public func currentSnapshot() -> EnrollmentScanSnapshot {
+        EnrollmentScanSnapshot(
+            candidates: rankedCandidates().map(\.info),
+            blockedNonTrackerPacketCount: blockedNonTrackerPacketCount,
+            ignoredUnverifiedPacketCount: ignoredUnverifiedPacketCount
+        )
+    }
+
+    /// Explicitly enrolls a user-selected candidate from the live list.
+    public func enrollCandidate(
+        peripheralID: UUID,
+        label: String,
+        iconName: String,
+        timestamp: TimeInterval
+    ) -> TrackerFingerprint? {
+        guard let target = rankedCandidates().first(where: { $0.info.peripheralID == peripheralID }),
+              let representative = target.packets.last else {
+            return nil
+        }
+        return makeFingerprint(
+            from: representative,
+            leader: target.info,
+            label: label,
+            iconName: iconName,
+            timestamp: timestamp
+        )
     }
 
     public mutating func ingest(
@@ -342,10 +483,24 @@ public struct ProximityEnrollmentEvaluator: Sendable {
     ) -> ProximityEnrollmentStatus {
         pruneExpiredPackets(relativeTo: packet.timestamp)
 
-        guard packet.isValidSignal,
-              !BLEManufacturerParser.isKnownNonTrackerAppleContinuityDevice(packet),
-              !isAlreadyPairedEmitter(packet),
-              packet.rssi >= strictDetectionCutoffRSSI else {
+        guard packet.isValidSignal, !isAlreadyPairedEmitter(packet) else {
+            return currentWaitingStatus()
+        }
+
+        // 1. Hard block against WHOOP, watches, headphones, HID, and Mac/iOS Continuity
+        if BLEManufacturerParser.isKnownNonTrackerDevice(packet) {
+            blockedNonTrackerPacketCount += 1
+            return currentWaitingStatus()
+        }
+
+        // 2. Positive Find My / Tracker signature filter (enabled by default)
+        let isVerifiedTracker = BLEManufacturerParser.isVerifiedTrackerSignature(packet)
+        if requireVerifiedTrackerSignature && !isVerifiedTracker {
+            ignoredUnverifiedPacketCount += 1
+            return currentWaitingStatus()
+        }
+
+        guard packet.rssi >= strictDetectionCutoffRSSI else {
             return currentWaitingStatus()
         }
 
@@ -354,6 +509,13 @@ public struct ProximityEnrollmentEvaluator: Sendable {
         let ranked = rankedCandidates()
         guard let leader = ranked.first else {
             return .waitingForCloseProximity(closestCandidate: nil)
+        }
+
+        if manualConfirmationOnly {
+            if leader.info.averageRSSI > minimumProximityRSSI {
+                return .collecting(candidate: leader.info)
+            }
+            return .waitingForCloseProximity(closestCandidate: leader.info)
         }
 
         guard leader.info.averageRSSI > minimumProximityRSSI else {
@@ -373,7 +535,10 @@ public struct ProximityEnrollmentEvaluator: Sendable {
                 peripheralID: leader.info.peripheralID,
                 localName: leader.info.localName,
                 decoded: leader.decoded,
+                serviceUUIDs: leader.info.serviceUUIDs,
                 frameDescription: leader.info.frameDescription,
+                isVerifiedTrackerSignature: leader.info.isVerifiedTrackerSignature,
+                latestRSSI: leader.info.latestRSSI,
                 averageRSSI: leader.info.averageRSSI,
                 sampleCount: closeSamples.count,
                 requiredCount: requiredSampleCount
@@ -420,13 +585,19 @@ public struct ProximityEnrollmentEvaluator: Sendable {
             let meanRSSI = packets.reduce(0.0) { $0 + $1.rssi } / Double(packets.count)
             let decoded = BLEManufacturerParser.decode(latestPacket.manufacturerData)
             let closeSampleCount = packets.filter { $0.rssi > minimumProximityRSSI }.count
+            let mergedServices = Array(
+                Set(latestPacket.serviceUUIDs).union(latestPacket.serviceDataHex.keys)
+            ).sorted()
             let candidateInfo = DetectedCandidateInfo(
                 peripheralID: peripheralID,
                 localName: latestPacket.localName,
                 decoded: decoded,
+                serviceUUIDs: mergedServices,
                 frameDescription: BLEManufacturerParser.describeFrame(latestPacket),
+                isVerifiedTrackerSignature: BLEManufacturerParser.isVerifiedTrackerSignature(latestPacket),
+                latestRSSI: latestPacket.rssi,
                 averageRSSI: meanRSSI,
-                sampleCount: closeSampleCount,
+                sampleCount: manualConfirmationOnly ? packets.count : closeSampleCount,
                 requiredCount: requiredSampleCount
             )
             return RankedCandidate(info: candidateInfo, packets: packets, decoded: decoded)
@@ -495,7 +666,7 @@ public struct SessionTrackerMatcher: Sendable {
 
     public mutating func accept(_ packet: BLEAdvertisementPacket) -> RSSISample? {
         guard packet.isValidSignal,
-              !BLEManufacturerParser.isKnownNonTrackerAppleContinuityDevice(packet),
+              !BLEManufacturerParser.isKnownNonTrackerDevice(packet),
               !excludedPeripheralIDs.contains(packet.peripheralID) else {
             return nil
         }
@@ -507,20 +678,16 @@ public struct SessionTrackerMatcher: Sendable {
             return nil
         }
 
-        // 1. Direct match on bound peripheral UUID or identical unique Find My payload key
         if matchesDirectlyBoundIdentity(packet: packet, decoded: decoded) {
             return bindAndAccept(packet: packet, decoded: decoded)
         }
 
-        // 2. Never auto-switch onto another UUID unless heuristic MAC rotation is enabled
-        //    AND we already heard the bound tracker in this session (prevents startup hijacking).
         guard allowHeuristicMACRotation,
               hasReceivedPacketInCurrentRun,
               !isWithinSilenceGuardWindow(at: packet.timestamp) else {
             return nil
         }
 
-        // 3. Post-MAC-rotation handover (> 4.0s silence with matching signature & coherent RSSI)
         guard fingerprint.matchesSignature(of: packet),
               isCoherentRSSIForRotation(incomingRSSI: packet.rssi, at: packet.timestamp) else {
             return nil

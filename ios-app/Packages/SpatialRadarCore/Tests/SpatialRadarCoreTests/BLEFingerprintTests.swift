@@ -400,4 +400,98 @@ struct BLEFingerprintTests {
         #expect(visibleDiag?.matchKind == .nearbyDiagnosticCandidate)
         #expect(monitor.stats.matchedEventCount == 2) // Strict count remains untouched
     }
+
+    @Test("Blocks WHOOP 4.0/5.0 fitness bracelets, Heart Rate 180D straps, and unverified generic BLE devices from pairing")
+    func blocksWhoopBraceletAndNonTrackerPeripherals() {
+        var evaluator = ProximityEnrollmentEvaluator(
+            minimumProximityRSSI: -48.0,
+            strictDetectionCutoffRSSI: -70.0,
+            requiredSampleCount: 3,
+            windowDurationSeconds: 10.0,
+            requireVerifiedTrackerSignature: true,
+            manualConfirmationOnly: true
+        )
+
+        let whoop4ID = UUID()
+        let whoop5ID = UUID()
+        let randomSpeakerID = UUID()
+        let ugreenTrackerID = UUID()
+
+        // 1. WHOOP 4.0 packet right on the user's wrist (-35 dBm) with 6108xxxx UUID / 180D Heart Rate
+        _ = evaluator.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: whoop4ID,
+                localName: "WHOOP 4B2910",
+                serviceUUIDs: ["61080000-8D6D-82B8-614A-1C8CB0F8DCC6", "180D"],
+                rssi: -35.0,
+                timestamp: 1.0
+            )
+        )
+
+        // 2. WHOOP 5.0 anonymous packet without localName, advertising FD4B0001-...
+        _ = evaluator.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: whoop5ID,
+                serviceUUIDs: ["FD4B0001-CCE1-4033-93CE-002D5875F58A"],
+                rssi: -34.0,
+                timestamp: 1.2
+            )
+        )
+
+        // 3. Generic unknown BLE gadget without Find My signature
+        _ = evaluator.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: randomSpeakerID,
+                manufacturerData: Data([0xE0, 0x00, 0x01, 0x02]),
+                rssi: -39.0,
+                timestamp: 1.4
+            )
+        )
+
+        let snapshotBeforeTracker = evaluator.currentSnapshot()
+        #expect(snapshotBeforeTracker.candidates.isEmpty)
+        #expect(snapshotBeforeTracker.blockedNonTrackerPacketCount == 2)
+        #expect(snapshotBeforeTracker.ignoredUnverifiedPacketCount == 1)
+
+        // 4. Even if user widens filter (requireVerifiedTrackerSignature = false), WHOOP MUST STILL BE BLOCKED
+        evaluator.requireVerifiedTrackerSignature = false
+        _ = evaluator.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: whoop4ID,
+                serviceUUIDs: ["180D"],
+                rssi: -34.0,
+                timestamp: 1.6
+            )
+        )
+        #expect(evaluator.currentSnapshot().candidates.isEmpty)
+
+        // 5. Real UGREEN FineTrack emitting every 2.0 seconds (t = 2.0, 4.0, 6.0)
+        evaluator.requireVerifiedTrackerSignature = true
+        for step in 0..<3 {
+            let t = 2.0 + Double(step) * 2.0
+            _ = evaluator.ingest(
+                BLEAdvertisementPacket(
+                    peripheralID: ugreenTrackerID,
+                    manufacturerData: Data([0x4C, 0x00, 0x12, 0x02, 0x00, 0x04]),
+                    serviceUUIDs: ["FD44"],
+                    rssi: -46.0,
+                    timestamp: t
+                )
+            )
+        }
+
+        let snapshotWithTracker = evaluator.currentSnapshot()
+        #expect(snapshotWithTracker.candidates.count == 1)
+        #expect(snapshotWithTracker.candidates.first?.peripheralID == ugreenTrackerID)
+        #expect(snapshotWithTracker.candidates.first?.sampleCount == 3)
+
+        let enrolled = evaluator.enrollCandidate(
+            peripheralID: ugreenTrackerID,
+            label: "UGREEN Clés",
+            iconName: "key.fill",
+            timestamp: 6.1
+        )
+        #expect(enrolled?.activeSessionPeripheralID == ugreenTrackerID)
+        #expect(enrolled?.nonTrackerProfileWarningReason == nil)
+    }
 }

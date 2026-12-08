@@ -77,6 +77,8 @@ public final class RadarSessionViewModel {
     public private(set) var latestSmoothedRSSI: Double?
     public private(set) var rssiTrendDBm: Double = 0.0
     public private(set) var enrollmentStatus: ProximityEnrollmentStatus = .waitingForCloseProximity(closestCandidate: nil)
+    public private(set) var enrollmentSnapshot = EnrollmentScanSnapshot()
+    public private(set) var requireVerifiedTrackerSignatureDuringPairing: Bool = true
     public private(set) var isSimulationRunning: Bool = false
     public var importErrorMessage: String?
 
@@ -147,6 +149,8 @@ public final class RadarSessionViewModel {
         signalMonitorTask = nil
         enrollmentTask?.cancel()
         enrollmentStatus = .waitingForCloseProximity(closestCandidate: nil)
+        enrollmentSnapshot = EnrollmentScanSnapshot()
+        requireVerifiedTrackerSignatureDuringPairing = true
 
         let resolvedLabel = resolvedEnrollmentLabel(from: label)
         let excludedIDs = catalog.excludedPeripheralIDs()
@@ -157,19 +161,35 @@ public final class RadarSessionViewModel {
             let stream = self.bleScanner.enrollmentStream(
                 trackerLabel: resolvedLabel,
                 iconName: iconName,
+                requireVerifiedTrackerSignature: true,
                 excludedPeripheralIDs: excludedIDs,
                 excludedPayloadHexes: excludedPayloads
             )
-            for await status in stream {
+            for await update in stream {
                 if Task.isCancelled { break }
-                self.enrollmentStatus = status
-                if case let .enrolled(newFingerprint) = status {
+                self.enrollmentStatus = update.status
+                self.enrollmentSnapshot = update.snapshot
+                if case let .enrolled(newFingerprint) = update.status {
                     self.catalog.addOrUpdate(newFingerprint, selectImmediately: true)
                     self.persistCatalog()
                     break
                 }
             }
         }
+    }
+
+    public func setPairingRequireVerifiedTrackerSignature(_ required: Bool) {
+        requireVerifiedTrackerSignatureDuringPairing = required
+        bleScanner.setEnrollmentRequireVerifiedTrackerSignature(required)
+    }
+
+    public func confirmPairingCandidate(_ candidate: DetectedCandidateInfo, label: String, iconName: String) {
+        let resolvedLabel = resolvedEnrollmentLabel(from: label)
+        bleScanner.confirmEnrollmentCandidate(
+            peripheralID: candidate.peripheralID,
+            label: resolvedLabel,
+            iconName: iconName
+        )
     }
 
     public func cancelProximityEnrollment() {

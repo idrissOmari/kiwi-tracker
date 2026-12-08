@@ -104,10 +104,10 @@ public struct ProximityEnrollmentSheet: View {
 
     private var proximityPairingSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("2. Approchez le tracker de l'iPhone")
+            Text("2. Détectez et choisissez votre tracker UGREEN")
                 .font(.headline)
 
-            Text("Posez le tracker UGREEN directement contre le haut de votre iPhone (< 5 cm). Les trackers déjà enregistrés et les appareils distants sont automatiquement ignorés.")
+            Text("Approchez votre tracker UGREEN de l'iPhone. Votre bracelet WHOOP, votre Mac, les montres et écouteurs Bluetooth sont désormais automatiquement bloqués. Vous choisissez vous-même le tracker détecté dans la liste.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
@@ -127,50 +127,88 @@ public struct ProximityEnrollmentSheet: View {
 
     @ViewBuilder
     private var livePairingStatusCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            switch viewModel.enrollmentStatus {
-            case let .waitingForCloseProximity(closestCandidate):
-                Label("En attente d'un contact direct (> -42 dBm)", systemImage: "wave.3.right")
-                    .font(.subheadline.weight(.semibold))
-
-                RSSISignalMeterView(rssi: closestCandidate?.averageRSSI)
-
-                if let candidate = closestCandidate {
-                    CandidateIdentityBadge(candidate: candidate)
-                }
-
-                Text("Collez le nouveau tracker tout près du module caméra au dos de l'iPhone.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
-            case let .collecting(candidate):
-                Label(
-                    "Tracker détecté — verrouillage (\(candidate.sampleCount)/\(candidate.requiredCount))",
-                    systemImage: "checkmark.shield"
+        if case let .enrolled(fingerprint) = viewModel.enrollmentStatus {
+            enrolledSuccessContent(for: fingerprint)
+                .padding(18)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    Color(uiColor: .secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous)
                 )
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(PulseFindTheme.ionCyan)
+        } else {
+            activeCandidateScannerContent
+        }
+    }
 
-                CandidateIdentityBadge(candidate: candidate)
-                ProgressView(value: Double(candidate.sampleCount), total: Double(candidate.requiredCount))
-                RSSISignalMeterView(rssi: candidate.averageRSSI)
-
-            case let .ambiguousMultipleStrongEmitters(candidates):
-                Label("Plusieurs nouveaux trackers collés à l'iPhone", systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+    private var activeCandidateScannerContent: some View {
+        let snapshot = viewModel.enrollmentSnapshot
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Recherche de trackers Find My / UGREEN...", systemImage: "wave.3.right")
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PulseFindTheme.ionCyan)
+                Spacer()
+                ProgressView()
+                    .controlSize(.small)
+            }
 
-                ForEach(candidates, id: \.peripheralID) { candidate in
-                    CandidateIdentityBadge(candidate: candidate)
+            // Anti-WHOOP & Anti-Mac live shield counter
+            VStack(alignment: .leading, spacing: 3) {
+                Label(
+                    "Bouclier anti-parasites : \(snapshot.blockedNonTrackerPacketCount) trames WHOOP / Mac / montres bloquées",
+                    systemImage: "shield.lefthalf.filled"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.green)
+
+                if viewModel.requireVerifiedTrackerSignatureDuringPairing {
+                    Text("Autres appareils BLE non-Find-My ignorés : \(snapshot.ignoredUnverifiedPacketCount)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                Text("Ne gardez qu'un seul tracker non appairé contre l'iPhone pendant l'enregistrement.")
-                    .font(.footnote)
+            if snapshot.candidates.isEmpty {
+                noTrackerCandidateYetCard
+            } else {
+                Text("Astuce : éloignez puis recollez votre tracker à l'iPhone pour vérifier que ses dBm bougent, puis appuyez sur « Appairer ce tracker » :")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
 
-            case let .enrolled(fingerprint):
-                enrolledSuccessContent(for: fingerprint)
+                ForEach(snapshot.candidates) { candidate in
+                    SelectableCandidateCard(
+                        candidate: candidate,
+                        onConfirmTap: {
+                            viewModel.confirmPairingCandidate(
+                                candidate,
+                                label: labelInput,
+                                iconName: selectedIcon
+                            )
+                        }
+                    )
+                }
             }
+
+            Divider()
+
+            Toggle(
+                isOn: Binding(
+                    get: { !viewModel.requireVerifiedTrackerSignatureDuringPairing },
+                    set: { widen in viewModel.setPairingRequireVerifiedTrackerSignature(!widen) }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Afficher aussi les balises BLE non standard")
+                        .font(.caption.weight(.semibold))
+                    Text("Utile si le tracker n'émet pas encore en mode Apple Find My. Votre bracelet WHOOP et le Mac restent 100 % bloqués.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(.orange)
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -178,6 +216,24 @@ public struct ProximityEnrollmentSheet: View {
             Color(uiColor: .secondarySystemBackground),
             in: RoundedRectangle(cornerRadius: 18, style: .continuous)
         )
+    }
+
+    private var noTrackerCandidateYetCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Aucun tracker UGREEN / Find My détecté pour l'instant")
+                .font(.subheadline.weight(.semibold))
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("1. Appuyez une fois sur le bouton physique de votre tracker UGREEN (bip) pour réveiller son émission Bluetooth.")
+                Text("2. Un tracker Find My émet 1 trame toutes les 2 secondes : maintenez-le contre le haut de l'iPhone pendant 4 à 6 secondes.")
+                Text("3. Attention : si votre tracker est déjà enregistré dans l'app « Localiser » d'Apple sur CET iPhone, iOS maintient parfois une connexion privée qui coupe ses annonces publiques.")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func enrolledSuccessContent(for fingerprint: TrackerFingerprint) -> some View {
@@ -255,42 +311,71 @@ public struct ProximityEnrollmentSheet: View {
 
 // MARK: - Candidate Identity & Signal Strength Subviews
 
-private struct CandidateIdentityBadge: View {
+private struct SelectableCandidateCard: View {
     let candidate: DetectedCandidateInfo
+    let onConfirmTap: () -> Void
+
+    private var isCloseContact: Bool {
+        candidate.latestRSSI > -52.0
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "cpu")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(PulseFindTheme.ionCyan)
+                Image(systemName: candidate.isVerifiedTrackerSignature ? "sensor.tag.radiowaves.forward.fill" : "dot.radiowaves.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(candidate.isVerifiedTrackerSignature ? .green : .orange)
+
                 Text("ID \(candidate.shortID)")
-                    .font(.caption.monospaced().weight(.semibold))
-                if let companyHex = candidate.companyIDHex {
-                    Text("• \(companyHex)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                    .font(.subheadline.monospaced().weight(.bold))
+
+                if let name = candidate.localName, !name.isEmpty {
+                    Text("• \(name)")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                 }
+
                 Spacer()
-                Text(String(format: "%.0f dBm", candidate.averageRSSI))
-                    .font(.caption.monospacedDigit().weight(.medium))
+
+                Text(String(format: "%.0f dBm", candidate.latestRSSI))
+                    .font(.subheadline.monospacedDigit().weight(.bold))
+                    .foregroundStyle(isCloseContact ? .green : .orange)
+            }
+
+            HStack {
+                Text(candidate.frameDescription)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("Trames : \(candidate.sampleCount)")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.secondary)
             }
 
-            Text(candidate.frameDescription)
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
+            RSSISignalMeterView(rssi: candidate.latestRSSI)
+
+            Button(action: onConfirmTap) {
+                Label("Appairer ce tracker (\(candidate.shortID))", systemImage: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(isCloseContact ? .green : PulseFindTheme.ionCyan)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(14)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isCloseContact ? Color.green.opacity(0.6) : Color.primary.opacity(0.12), lineWidth: 1.2)
+        )
     }
 }
 
 private struct RSSISignalMeterView: View {
-    private static let floorRSSI: Double = -55.0
-    private static let spanDBm: Double = 25.0
-    private static let closeProximityThresholdDBm: Double = -42.0
+    private static let floorRSSI: Double = -78.0
+    private static let spanDBm: Double = 46.0
+    private static let closeProximityThresholdDBm: Double = -52.0
 
     let rssi: Double?
 

@@ -72,14 +72,39 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
         return String(format: "0x%02X", payloadType)
     }
 
-    /// Detects if an older saved profile accidentally captured a Mac/iPad/Watch Continuity frame (e.g. 0x10 Nearby Info).
+    /// Detects if an older saved profile accidentally captured a wearable (e.g. WHOOP) or Mac/iPhone Continuity frame.
     public var isLikelyNonTrackerContinuityProfile: Bool {
-        guard companyID == DecodedManufacturerSignature.appleCompanyID,
-              let payloadType,
-              !serviceUUIDs.contains(DecodedManufacturerSignature.findMyServiceUUID) else {
-            return false
+        nonTrackerProfileWarningReason != nil
+    }
+
+    public var nonTrackerProfileWarningReason: String? {
+        if let localServicesWarning = nonTrackerServiceReason {
+            return localServicesWarning
         }
-        return DecodedManufacturerSignature.nonTrackerAppleContinuityTypes.contains(payloadType)
+        if companyID == DecodedManufacturerSignature.appleCompanyID,
+           let payloadType,
+           !serviceUUIDs.contains(DecodedManufacturerSignature.findMyServiceUUID),
+           DecodedManufacturerSignature.nonTrackerAppleContinuityTypes.contains(payloadType) {
+            return String(format: "Trame système Apple Continuity Mac/iPhone (0x%02X)", payloadType)
+        }
+        if hasExplicitManufacturerData == false,
+           Set(serviceUUIDs).isDisjoint(with: BLEManufacturerParser.verifiedTrackerServiceUUIDs) {
+            return "Périphérique BLE générique sans signature Apple Find My (ex. bracelet WHOOP ou accessoire connecté)"
+        }
+        return nil
+    }
+
+    private var nonTrackerServiceReason: String? {
+        for uuid in serviceUUIDs {
+            let upper = uuid.uppercased()
+            if upper == "180D" || upper.hasPrefix("6108") || upper.hasPrefix("FD4B") {
+                return "Bracelet / capteur cardiaque Bluetooth (type WHOOP — service \(upper.prefix(8)))"
+            }
+            if BLEManufacturerParser.nonTrackerServiceUUIDs.contains(upper) {
+                return "Accessoire Bluetooth non-tracker (service \(upper))"
+            }
+        }
+        return nil
     }
 
     public static func ugreenFineTrackDefault(label: String = "UGREEN FineTrack") -> TrackerFingerprint {
@@ -96,7 +121,7 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
     }
 
     public func matchesSignature(of packet: BLEAdvertisementPacket) -> Bool {
-        guard !BLEManufacturerParser.isKnownNonTrackerAppleContinuityDevice(packet) else {
+        guard !BLEManufacturerParser.isKnownNonTrackerDevice(packet) else {
             return false
         }
         if hasExplicitManufacturerData != false,

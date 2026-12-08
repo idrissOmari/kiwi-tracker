@@ -163,13 +163,13 @@ public struct TrackerSignalMonitorView: View {
 
     private func continuityPollutionWarningCard(for tracker: TrackerFingerprint) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Profil d'appairage suspect détecté (\(tracker.payloadTypeHexString))", systemImage: "exclamationmark.triangle.fill")
+            Label("Ce profil enregistré n'est pas un tracker UGREEN", systemImage: "exclamationmark.triangle.fill")
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(.orange)
 
-            Text("Ce profil avait enregistré une trame Apple Continuity Mac/iPhone (\(tracker.payloadTypeHexString)) lors d'un ancien essai. Supprimez ce tracker puis ré-appairez votre UGREEN : les signaux parasites du Mac sont désormais bloqués.")
+            Text("Détecté comme : \(tracker.nonTrackerProfileWarningReason ?? "Accessoire Bluetooth non-Find-My"). Retournez dans « Mes trackers », supprimez cet enregistrement puis ré-appairez votre UGREEN : votre bracelet WHOOP est désormais bloqué à 100 %.")
                 .font(.caption)
-                .foregroundStyle(Color.white.opacity(0.85))
+                .foregroundStyle(Color.white.opacity(0.88))
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -369,7 +369,7 @@ public struct TrackerSignalMonitorView: View {
                 diagnosticLine("État CoreBluetooth", value: hw.bluetoothStateLabel)
                 diagnosticLine("UUID connu du cache iOS", value: hw.isKnownToCoreBluetoothCache ? "Oui" : "Non")
                 diagnosticLine("Trames BLE ambiantes captées", value: "\(stats.totalAmbientValidPacketsSeen)")
-                diagnosticLine("Trames Mac/iOS Continuity filtrées", value: "\(stats.filteredAppleContinuityPackets)")
+                diagnosticLine("Trames parasites filtrées (WHOOP, Mac…)", value: "\(stats.filteredAppleContinuityPackets)")
                 diagnosticLine("Vos autres trackers appairés ignorés", value: "\(stats.ignoredOtherPairedTrackerPackets)")
 
                 if !hw.systemConnectedPeripheralsSummary.isEmpty {

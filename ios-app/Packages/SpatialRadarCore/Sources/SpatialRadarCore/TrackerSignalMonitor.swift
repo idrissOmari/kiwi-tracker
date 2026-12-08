@@ -200,8 +200,8 @@ public struct TrackerSignalSessionMonitor: Sendable {
             )
         }
 
-        // 2. Count & drop known Mac/iPhone/iPad/Watch Continuity frames
-        if BLEManufacturerParser.isKnownNonTrackerAppleContinuityDevice(packet) {
+        // 2. Count & drop known non-tracker peripherals (WHOOP, watches, headphones, Mac/iPhone Continuity)
+        if BLEManufacturerParser.isKnownNonTrackerDevice(packet) {
             stats.filteredAppleContinuityPackets += 1
             return nil
         }

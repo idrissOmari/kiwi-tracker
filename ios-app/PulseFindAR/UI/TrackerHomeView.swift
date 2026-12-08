@@ -356,6 +356,13 @@ private struct TrackerRowCard: View {
                         .foregroundStyle(PulseFindTheme.ionCyan)
                 }
             }
+
+            if tracker.nonTrackerProfileWarningReason != nil {
+                Label("Ancien profil non-tracker (ex. WHOOP) — à supprimer", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+            }
         }
     }
 
