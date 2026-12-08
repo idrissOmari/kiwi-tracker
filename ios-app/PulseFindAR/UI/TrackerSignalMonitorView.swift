@@ -16,6 +16,7 @@ public struct TrackerSignalMonitorView: View {
     @State private var isShowingDetailSheet = false
     @State private var copiedBannerVisible = false
     @State private var flashHighlight = false
+    @State private var expandedEventIDs: Set<UUID> = []
 
     public init(viewModel: RadarSessionViewModel) {
         self.viewModel = viewModel
@@ -435,12 +436,25 @@ public struct TrackerSignalMonitorView: View {
             if viewModel.receivedSignalEvents.isEmpty {
                 emptyEventsCard
             } else {
+                Text("La dernière trame reçue affiche automatiquement son contenu global complet (touchez n'importe quelle trame pour la déplier/replier).")
+                    .font(.caption)
+                    .foregroundStyle(Color.white.opacity(0.68))
+
                 LazyVStack(spacing: 10) {
-                    ForEach(viewModel.receivedSignalEvents) { event in
+                    ForEach(Array(viewModel.receivedSignalEvents.enumerated()), id: \.element.id) { index, event in
+                        let isExpanded = expandedEventIDs.contains(event.id) || (index == 0 && expandedEventIDs.isEmpty)
                         SignalEventRowCard(
                             event: event,
                             formattedTime: Self.timeFormatter.string(from: event.receivedAt),
                             rssiColor: Self.colorForRSSI(event.rawRSSI),
+                            isFullContentExpanded: isExpanded,
+                            onToggleFullContent: {
+                                if expandedEventIDs.contains(event.id) {
+                                    expandedEventIDs.remove(event.id)
+                                } else {
+                                    expandedEventIDs.insert(event.id)
+                                }
+                            },
                             onRebindTap: event.matchKind == .nearbyDiagnosticCandidate
                                 ? { viewModel.rebindSelectedTrackerToCandidate(event) }
                                 : nil
@@ -518,6 +532,8 @@ private struct SignalEventRowCard: View {
     let event: TrackerSignalEvent
     let formattedTime: String
     let rssiColor: Color
+    let isFullContentExpanded: Bool
+    let onToggleFullContent: () -> Void
     let onRebindTap: (() -> Void)?
 
     private var isConfirmed: Bool {
@@ -525,59 +541,74 @@ private struct SignalEventRowCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text(isConfirmed ? "#\(event.sequenceNumber)" : "DIAG #\(event.sequenceNumber)")
-                    .font(.caption.monospaced().weight(.bold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        isConfirmed ? Color.green.opacity(0.22) : Color.orange.opacity(0.22),
-                        in: Capsule()
-                    )
-                    .foregroundStyle(isConfirmed ? .green : .orange)
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: onToggleFullContent) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(isConfirmed ? "#\(event.sequenceNumber)" : "DIAG #\(event.sequenceNumber)")
+                            .font(.caption.monospaced().weight(.bold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                isConfirmed ? Color.green.opacity(0.22) : Color.orange.opacity(0.22),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(isConfirmed ? .green : .orange)
 
-                Text(formattedTime)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(Color.white.opacity(0.85))
+                        Text(formattedTime)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(Color.white.opacity(0.85))
 
-                if let dt = event.deltaSincePreviousSeconds {
-                    Text(String(format: "+%.2f s", dt))
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(Color.white.opacity(0.62))
+                        if let dt = event.deltaSincePreviousSeconds {
+                            Text(String(format: "+%.2f s", dt))
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(Color.white.opacity(0.62))
+                        }
+
+                        Spacer()
+
+                        Text(String(format: "%.0f dBm", event.rawRSSI))
+                            .font(.subheadline.monospacedDigit().weight(.bold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                            .background(rssiColor.opacity(0.20), in: Capsule())
+                            .foregroundStyle(rssiColor)
+
+                        Image(systemName: isFullContentExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.white.opacity(0.65))
+                    }
+
+                    HStack(spacing: 6) {
+                        Image(systemName: isConfirmed ? "checkmark.seal.fill" : "questionmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(isConfirmed ? .green : .orange)
+
+                        Text("\(event.matchKind.badgeTitle) (\(event.shortID))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isConfirmed ? .white : .orange)
+
+                        Spacer()
+
+                        Text(String(format: "Lissé %.1f dBm", event.smoothedRSSI))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Color.white.opacity(0.68))
+                    }
+
+                    Text("\(event.frameDescription) • \(event.proximityZoneLabel)")
+                        .font(.caption)
+                        .foregroundStyle(PulseFindTheme.ionCyan)
                 }
-
-                Spacer()
-
-                Text(String(format: "%.0f dBm", event.rawRSSI))
-                    .font(.subheadline.monospacedDigit().weight(.bold))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(rssiColor.opacity(0.20), in: Capsule())
-                    .foregroundStyle(rssiColor)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            HStack(spacing: 6) {
-                Image(systemName: isConfirmed ? "checkmark.seal.fill" : "questionmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(isConfirmed ? .green : .orange)
+            if isFullContentExpanded {
+                Divider()
+                    .overlay(Color.white.opacity(0.14))
 
-                Text("\(event.matchKind.badgeTitle) (\(event.shortID))")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isConfirmed ? .white : .orange)
-
-                Spacer()
-
-                Text(String(format: "Lissé %.1f dBm", event.smoothedRSSI))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(Color.white.opacity(0.68))
+                FullBLEFrameContentView(inspected: event.inspectedFrame)
             }
-
-            Text("\(event.frameDescription) • \(event.proximityZoneLabel)")
-                .font(.caption)
-                .foregroundStyle(PulseFindTheme.ionCyan)
-
-            rawPayloadDetails
 
             if let onRebindTap {
                 Button(action: onRebindTap) {
@@ -600,36 +631,9 @@ private struct SignalEventRowCard: View {
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(
-                    isConfirmed ? Color.white.opacity(0.11) : Color.orange.opacity(0.35),
-                    lineWidth: 1
+                    isConfirmed ? Color.white.opacity(isFullContentExpanded ? 0.35 : 0.11) : Color.orange.opacity(0.35),
+                    lineWidth: isFullContentExpanded ? 1.4 : 1
                 )
         )
-    }
-
-    @ViewBuilder
-    private var rawPayloadDetails: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            if let hex = event.rawManufacturerHex {
-                Text("Mfg Hex : \(hex)")
-                    .lineLimit(2)
-            }
-            if !event.serviceUUIDs.isEmpty {
-                Text("Services : \(event.serviceUUIDs.joined(separator: ", "))")
-            }
-            if !event.serviceDataHex.isEmpty {
-                ForEach(event.serviceDataHex.keys.sorted(), id: \.self) { key in
-                    Text("ServiceData[\(key)] : \(event.serviceDataHex[key] ?? "")")
-                }
-            }
-            if let name = event.localName, !name.isEmpty {
-                Text("Nom BLE : \(name)")
-            }
-            if let connectable = event.isConnectable {
-                Text("Connectable : \(connectable ? "Oui" : "Non")\(event.txPowerLevel.map { " • TxPower \($0) dBm" } ?? "")")
-            }
-        }
-        .font(.system(size: 11, weight: .regular, design: .monospaced))
-        .foregroundStyle(Color.white.opacity(0.68))
-        .textSelection(.enabled)
     }
 }

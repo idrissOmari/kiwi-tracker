@@ -494,4 +494,33 @@ struct BLEFingerprintTests {
         #expect(enrolled?.activeSessionPeripheralID == ugreenTrackerID)
         #expect(enrolled?.nonTrackerProfileWarningReason == nil)
     }
+
+    @Test("BLEFrameInspector decodes global frame bytes, battery status bits, indexed hex dump, and service data")
+    func inspectsCompleteRawBLEFrameContents() {
+        // Status byte 0x50 = 0b0101_0000 -> bits 7..6 == 01 ("Batterie Moyenne")
+        let packet = BLEAdvertisementPacket(
+            peripheralID: UUID(),
+            localName: "FineTrack",
+            manufacturerData: Data([0x4C, 0x00, 0x12, 0x02, 0x50, 0xA4]),
+            serviceUUIDs: ["FD44", "FCB2"],
+            serviceDataHex: ["FCB2": "0100"],
+            rawAdvertisementEntries: [
+                "kCBAdvDataIsConnectable": "1",
+                "kCBAdvDataManufacturerData": "<4C00 1202 50A4>"
+            ],
+            isConnectable: true,
+            txPowerLevel: 0,
+            rssi: -46.0,
+            timestamp: 42.0
+        )
+
+        let inspected = BLEFrameInspector.inspect(packet)
+        #expect(inspected.isVerifiedTracker == true)
+        #expect(inspected.isKnownNonTracker == false)
+        #expect(inspected.totalManufacturerBytes == 6)
+        #expect(inspected.indexedHexDump?.contains("4C 00 12 02 50 A4") == true)
+        #expect(inspected.decodedFields.contains(where: { $0.value.contains("Batterie Moyenne") }))
+        #expect(inspected.decodedFields.contains(where: { $0.value == "FD44" }))
+        #expect(inspected.rawDictionaryLines.count == 2)
+    }
 }

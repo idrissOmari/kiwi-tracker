@@ -56,6 +56,7 @@ public struct TrackerSignalEvent: Sendable, Equatable, Identifiable {
     public let localName: String?
     public let isConnectable: Bool?
     public let txPowerLevel: Int?
+    public let inspectedFrame: InspectedBLEFrame
 
     public init(
         id: UUID = UUID(),
@@ -74,7 +75,8 @@ public struct TrackerSignalEvent: Sendable, Equatable, Identifiable {
         serviceDataHex: [String: String],
         localName: String?,
         isConnectable: Bool?,
-        txPowerLevel: Int?
+        txPowerLevel: Int?,
+        inspectedFrame: InspectedBLEFrame
     ) {
         self.id = id
         self.sequenceNumber = sequenceNumber
@@ -98,6 +100,7 @@ public struct TrackerSignalEvent: Sendable, Equatable, Identifiable {
         self.localName = localName
         self.isConnectable = isConnectable
         self.txPowerLevel = txPowerLevel
+        self.inspectedFrame = inspectedFrame
     }
 
     public static func describeProximityZone(smoothedRSSI: Double) -> String {
@@ -235,7 +238,8 @@ public struct TrackerSignalSessionMonitor: Sendable {
             serviceDataHex: packet.serviceDataHex,
             localName: packet.localName,
             isConnectable: packet.isConnectable,
-            txPowerLevel: packet.txPowerLevel
+            txPowerLevel: packet.txPowerLevel,
+            inspectedFrame: BLEFrameInspector.inspect(packet)
         )
     }
 
@@ -324,7 +328,8 @@ public struct TrackerSignalSessionMonitor: Sendable {
             serviceDataHex: packet.serviceDataHex,
             localName: packet.localName,
             isConnectable: packet.isConnectable,
-            txPowerLevel: packet.txPowerLevel
+            txPowerLevel: packet.txPowerLevel,
+            inspectedFrame: BLEFrameInspector.inspect(packet)
         )
     }
 }

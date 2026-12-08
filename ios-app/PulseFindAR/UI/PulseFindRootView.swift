@@ -11,7 +11,10 @@ public struct PulseFindRootView: View {
 
     public var body: some View {
         Group {
-            if viewModel.isSignalMonitorActive {
+            if viewModel.isGlobalInspectorActive {
+                GlobalBLEFrameInspectorView(viewModel: viewModel)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            } else if viewModel.isSignalMonitorActive {
                 TrackerSignalMonitorView(viewModel: viewModel)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             } else if viewModel.isLocatingActive {
@@ -22,6 +25,7 @@ public struct PulseFindRootView: View {
                     .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: 0.25), value: viewModel.isGlobalInspectorActive)
         .animation(.easeInOut(duration: 0.25), value: viewModel.isSignalMonitorActive)
         .animation(.easeInOut(duration: 0.25), value: viewModel.isLocatingActive)
     }

@@ -29,6 +29,7 @@ public struct TrackerHomeView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
                         workflowStepsBanner
+                        globalFrameInspectorBannerButton
 
                         if viewModel.trackers.isEmpty {
                             emptyStateCard
@@ -97,6 +98,46 @@ public struct TrackerHomeView: View {
         Image(systemName: "chevron.right")
             .font(.caption2.weight(.bold))
             .foregroundStyle(.secondary)
+    }
+
+    private var globalFrameInspectorBannerButton: some View {
+        Button {
+            viewModel.beginGlobalFrameInspector()
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(PulseFindTheme.ionCyan.opacity(0.20))
+                        .frame(width: 44, height: 44)
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(PulseFindTheme.ionCyan)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Inspecter le contenu global des trames reçues")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                    Text("Voir en direct tous les octets, champs décodés et données brutes envoyés par votre tracker")
+                        .font(.caption)
+                        .foregroundStyle(Color.white.opacity(0.70))
+                        .multilineTextAlignment(.leading)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(PulseFindTheme.ionCyan)
+            }
+            .padding(14)
+            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(PulseFindTheme.ionCyan.opacity(0.45), lineWidth: 1.2)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private var emptyStateCard: some View {

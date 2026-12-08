@@ -48,6 +48,7 @@ public final class RadarSessionViewModel {
 
     private var bleTask: Task<Void, Never>?
     private var signalMonitorTask: Task<Void, Never>?
+    private var globalSnifferTask: Task<Void, Never>?
     private var poseTask: Task<Void, Never>?
     private var gpsTask: Task<Void, Never>?
     private var enrollmentTask: Task<Void, Never>?
@@ -65,6 +66,16 @@ public final class RadarSessionViewModel {
     public private(set) var signalSessionStats = TrackerSignalSessionStats()
     public private(set) var bleHardwareDiagnostics = BLEHardwareDiagnostics()
     public private(set) var lastEventFlashToken: Int = 0
+
+    /// Global Raw BLE Frame Sniffer & Byte-by-Byte Inspector mode
+    public private(set) var isGlobalInspectorActive: Bool = false
+    public private(set) var isGlobalInspectorPaused: Bool = false
+    public private(set) var globalSnifferFilter: GlobalBLESnifferFilter = .nearbyWithoutWearables
+    public private(set) var globalActiveEmitters: [SniffedBLEFrameRecord] = []
+    public private(set) var globalRecentFrames: [SniffedBLEFrameRecord] = []
+    public private(set) var globalTotalFramesSeen: Int = 0
+    public private(set) var globalBlockedFramesCount: Int = 0
+    public private(set) var globalBluetoothStateLabel: String = "Initialisation..."
 
     /// Legacy AR + Compass mode (kept set aside per user request)
     public private(set) var isLocatingActive: Bool = false
@@ -286,32 +297,150 @@ public final class RadarSessionViewModel {
         lines.append("Événements reçus du tracker : \(signalSessionStats.matchedEventCount)")
         lines.append("Trames BLE ambiantes vues : \(signalSessionStats.totalAmbientValidPacketsSeen) (Continuity Mac/iOS filtrées : \(signalSessionStats.filteredAppleContinuityPackets), Autres trackers appairés ignorés : \(signalSessionStats.ignoredOtherPairedTrackerPackets))")
 
-        lines.append("--- Derniers événements reçus (max 30) ---")
+        lines.append("--- Derniers événements reçus avec contenu global (max 15) ---")
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
 
-        for event in receivedSignalEvents.prefix(30) {
+        for event in receivedSignalEvents.prefix(15) {
             let timeStr = formatter.string(from: event.receivedAt)
             let dtStr = event.deltaSincePreviousSeconds.map { String(format: "+%.2fs", $0) } ?? "initial"
-            let hexStr = event.rawManufacturerHex ?? "nil"
-            let svcStr = event.serviceUUIDs.isEmpty ? "[]" : "[\(event.serviceUUIDs.joined(separator: ","))]"
+            lines.append("--------------------------------------------------")
             lines.append(
                 String(
-                    format: "#%d [%@ | %@] %@ | Brut %.0f dBm (Lissé %.1f dBm) | %@ | %@ | Mfg=%@ | Svc=%@",
+                    format: "#%d [%@ | %@] %@ | Brut %.0f dBm (Lissé %.1f dBm) | %@",
                     event.sequenceNumber,
                     timeStr,
                     dtStr,
                     event.shortID,
                     event.rawRSSI,
                     event.smoothedRSSI,
-                    event.matchKind.badgeTitle,
-                    event.frameDescription,
-                    hexStr,
-                    svcStr
+                    event.matchKind.badgeTitle
                 )
             )
+            lines.append(Self.formatInspectedFrameReport(event.inspectedFrame))
         }
         return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Global Raw BLE Frame Sniffer & Byte-by-Byte Inspector
+
+    public func beginGlobalFrameInspector() {
+        stopAllSensors()
+        isLocatingActive = false
+        isSignalMonitorActive = false
+        isGlobalInspectorPaused = false
+        globalSnifferFilter = .nearbyWithoutWearables
+        globalActiveEmitters.removeAll()
+        globalRecentFrames.removeAll()
+        globalTotalFramesSeen = 0
+        globalBlockedFramesCount = 0
+        isGlobalInspectorActive = true
+
+        startGlobalSnifferPipeline()
+    }
+
+    public func stopGlobalFrameInspectorAndReturnHome() {
+        globalSnifferTask?.cancel()
+        globalSnifferTask = nil
+        bleScanner.stopAll()
+        isGlobalInspectorActive = false
+        isGlobalInspectorPaused = false
+    }
+
+    public func toggleGlobalInspectorPause() {
+        isGlobalInspectorPaused.toggle()
+    }
+
+    public func setGlobalInspectorFilter(_ filter: GlobalBLESnifferFilter) {
+        globalSnifferFilter = filter
+        globalActiveEmitters.removeAll()
+        globalRecentFrames.removeAll()
+        bleScanner.setGlobalSnifferFilter(filter)
+    }
+
+    public func clearGlobalInspectorFrames() {
+        globalActiveEmitters.removeAll()
+        globalRecentFrames.removeAll()
+        globalTotalFramesSeen = 0
+        globalBlockedFramesCount = 0
+        bleScanner.resetGlobalSniffer()
+    }
+
+    /// Pairs a device directly from the Global BLE Frame Inspector and jumps into its live Signal Monitor.
+    public func pairEmitterFromInspector(_ record: SniffedBLEFrameRecord, customLabel: String? = nil) {
+        let decoded = BLEManufacturerParser.decode(record.packet.manufacturerData)
+        let mergedServices = Array(
+            Set(record.packet.serviceUUIDs).union(record.packet.serviceDataHex.keys)
+        ).sorted()
+        let label = resolvedEnrollmentLabel(from: customLabel ?? record.packet.localName ?? "")
+
+        let newFingerprint = TrackerFingerprint(
+            label: label,
+            iconName: TrackerFingerprint.defaultIconName,
+            companyID: decoded?.companyID ?? DecodedManufacturerSignature.appleCompanyID,
+            payloadType: decoded?.payloadType,
+            payloadLength: decoded?.payloadLength,
+            lastPayloadFingerprintHex: decoded?.rotatingPayloadHex,
+            serviceUUIDs: mergedServices,
+            hasExplicitManufacturerData: decoded != nil,
+            calibratedTxPowerAt1m: LogDistanceRadioModel.defaultTxPowerAt1m,
+            enrolledRSSIAtPairing: record.packet.rssi,
+            activeSessionPeripheralID: record.packet.peripheralID,
+            lastSeenTimestamp: record.packet.timestamp
+        )
+
+        catalog.addOrUpdate(newFingerprint, selectImmediately: true)
+        persistCatalog()
+        isGlobalInspectorActive = false
+        beginSignalMonitoring(trackerID: newFingerprint.id)
+    }
+
+    public func exportGlobalInspectorReport() -> String {
+        var lines: [String] = []
+        lines.append("=== PulseFind — Inspecteur Global des Trames BLE Reçues ===")
+        lines.append("Date export : \(Date().formatted(date: .numeric, time: .standard))")
+        lines.append("Filtre actif : \(globalSnifferFilter.rawValue)")
+        lines.append("Bluetooth : \(globalBluetoothStateLabel) | Trames totales vues : \(globalTotalFramesSeen) | WHOOP/Mac filtrées : \(globalBlockedFramesCount)")
+        lines.append("Émetteurs actifs détectés : \(globalActiveEmitters.count)")
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+
+        for record in globalActiveEmitters.prefix(20) {
+            lines.append("==================================================")
+            lines.append(
+                String(
+                    format: "Émetteur %@ (UUID %@) | %.0f dBm | %d trames reçues | Dernière à %@",
+                    record.shortID,
+                    record.packet.peripheralID.uuidString,
+                    record.packet.rssi,
+                    record.frameCountForEmitter,
+                    formatter.string(from: record.receivedAt)
+                )
+            )
+            lines.append(Self.formatInspectedFrameReport(record.inspected))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    public static func formatInspectedFrameReport(_ inspected: InspectedBLEFrame) -> String {
+        var out: [String] = []
+        out.append("Résumé : \(inspected.summaryTitle)")
+        if let hexDump = inspected.indexedHexDump {
+            out.append("Hexadécimal brut (\(inspected.totalManufacturerBytes) octets) :\n\(hexDump)")
+        }
+        out.append("Champs décodés :")
+        for field in inspected.decodedFields {
+            out.append("  • [\(field.byteRange)] \(field.label) = \(field.value)")
+            out.append("      ↳ \(field.explanation)")
+        }
+        if !inspected.rawDictionaryLines.isEmpty {
+            out.append("Dictionnaire brut CoreBluetooth (advertisementData) :")
+            for pair in inspected.rawDictionaryLines {
+                out.append("  • \(pair.key) : \(pair.value)")
+            }
+        }
+        return out.joined(separator: "\n")
     }
 
     // MARK: - Active AR + BLE Localization (Set Aside for Now)
@@ -358,6 +487,8 @@ public final class RadarSessionViewModel {
         bleTask = nil
         signalMonitorTask?.cancel()
         signalMonitorTask = nil
+        globalSnifferTask?.cancel()
+        globalSnifferTask = nil
         poseTask?.cancel()
         poseTask = nil
         gpsTask?.cancel()
@@ -483,6 +614,37 @@ public final class RadarSessionViewModel {
         simulationTask?.cancel()
         simulationTask = nil
         isSimulationRunning = false
+    }
+
+    private func startGlobalSnifferPipeline() {
+        globalSnifferTask?.cancel()
+        let activeFilter = globalSnifferFilter
+
+        globalSnifferTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let stream = self.bleScanner.globalSnifferStream(
+                filter: activeFilter,
+                minimumRSSI: -82.0
+            )
+            for await update in stream {
+                if Task.isCancelled { break }
+                self.globalBluetoothStateLabel = update.bluetoothStateLabel
+                guard !self.isGlobalInspectorPaused else { continue }
+
+                self.globalTotalFramesSeen = update.totalValidFramesSeen
+                self.globalBlockedFramesCount = update.blockedWearableAndMacFrames
+                self.globalActiveEmitters = update.activeEmitters
+
+                if let record = update.latestRecord {
+                    self.globalRecentFrames.insert(record, at: 0)
+                    if self.globalRecentFrames.count > Constants.maxStoredSignalEvents {
+                        self.globalRecentFrames.removeLast(
+                            self.globalRecentFrames.count - Constants.maxStoredSignalEvents
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private func startSignalMonitorPipeline() {

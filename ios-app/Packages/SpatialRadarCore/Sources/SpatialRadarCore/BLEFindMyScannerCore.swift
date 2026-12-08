@@ -7,7 +7,9 @@ public struct BLEAdvertisementPacket: Sendable, Equatable {
     public let localName: String?
     public let manufacturerData: Data?
     public let serviceUUIDs: [String]
+    public let solicitedServiceUUIDs: [String]
     public let serviceDataHex: [String: String]
+    public let rawAdvertisementEntries: [String: String]
     public let isConnectable: Bool?
     public let txPowerLevel: Int?
     public let rssi: Double
@@ -18,7 +20,9 @@ public struct BLEAdvertisementPacket: Sendable, Equatable {
         localName: String? = nil,
         manufacturerData: Data? = nil,
         serviceUUIDs: [String] = [],
+        solicitedServiceUUIDs: [String] = [],
         serviceDataHex: [String: String] = [:],
+        rawAdvertisementEntries: [String: String] = [:],
         isConnectable: Bool? = nil,
         txPowerLevel: Int? = nil,
         rssi: Double,
@@ -28,9 +32,11 @@ public struct BLEAdvertisementPacket: Sendable, Equatable {
         self.localName = localName
         self.manufacturerData = manufacturerData
         self.serviceUUIDs = serviceUUIDs.map { $0.uppercased() }
+        self.solicitedServiceUUIDs = solicitedServiceUUIDs.map { $0.uppercased() }
         self.serviceDataHex = Dictionary(
             uniqueKeysWithValues: serviceDataHex.map { ($0.key.uppercased(), $0.value.uppercased()) }
         )
+        self.rawAdvertisementEntries = rawAdvertisementEntries
         self.isConnectable = isConnectable
         self.txPowerLevel = txPowerLevel
         self.rssi = rssi
