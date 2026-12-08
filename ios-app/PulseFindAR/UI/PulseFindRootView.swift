@@ -1,9 +1,9 @@
 import SpatialRadarCore
 import SwiftUI
 
-/// Root router organizing the 3-step experience:
-/// - Home (`TrackerHomeView`): 1. Appairer -> 2. Choisir -> 3. Cliquer sur "Localiser"
-/// - Active Camera Radar (`ActiveRadarLocalizationView`): ARKit camera + 360° Compass Arrow HUD
+/// Root router organizing the focused 3-step experience:
+/// - Home (`TrackerHomeView`): 1. Appairer -> 2. Choisir -> 3. Voir les signaux reçus
+/// - Post-Pairing Signal Monitor (`TrackerSignalMonitorView`): Live BLE events & RSSI telemetry (Compass set aside)
 public struct PulseFindRootView: View {
     @State private var viewModel = RadarSessionViewModel()
 
@@ -11,7 +11,10 @@ public struct PulseFindRootView: View {
 
     public var body: some View {
         Group {
-            if viewModel.isLocatingActive {
+            if viewModel.isSignalMonitorActive {
+                TrackerSignalMonitorView(viewModel: viewModel)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            } else if viewModel.isLocatingActive {
                 ActiveRadarLocalizationView(viewModel: viewModel)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             } else {
@@ -19,6 +22,7 @@ public struct PulseFindRootView: View {
                     .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: 0.25), value: viewModel.isSignalMonitorActive)
         .animation(.easeInOut(duration: 0.25), value: viewModel.isLocatingActive)
     }
 }

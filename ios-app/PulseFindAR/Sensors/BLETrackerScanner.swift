@@ -7,17 +7,49 @@ public struct TrackedBLESample: Sendable, Equatable {
     public let updatedFingerprint: TrackerFingerprint
 }
 
+public struct BLEHardwareDiagnostics: Sendable, Equatable {
+    public var bluetoothStateLabel: String
+    public var isBluetoothPoweredOn: Bool
+    public var isScanningActive: Bool
+    public var isKnownToCoreBluetoothCache: Bool
+    public var systemConnectedPeripheralsSummary: [String]
+
+    public init(
+        bluetoothStateLabel: String = "Initialisation...",
+        isBluetoothPoweredOn: Bool = false,
+        isScanningActive: Bool = false,
+        isKnownToCoreBluetoothCache: Bool = false,
+        systemConnectedPeripheralsSummary: [String] = []
+    ) {
+        self.bluetoothStateLabel = bluetoothStateLabel
+        self.isBluetoothPoweredOn = isBluetoothPoweredOn
+        self.isScanningActive = isScanningActive
+        self.isKnownToCoreBluetoothCache = isKnownToCoreBluetoothCache
+        self.systemConnectedPeripheralsSummary = systemConnectedPeripheralsSummary
+    }
+}
+
+public struct BLESignalMonitorUpdate: Sendable, Equatable {
+    public let event: TrackerSignalEvent?
+    public let stats: TrackerSignalSessionStats
+    public let updatedFingerprint: TrackerFingerprint
+    public let hardwareDiagnostics: BLEHardwareDiagnostics
+}
+
 /// Hardware BLE scanner running on a dedicated serial queue and publishing `AsyncStream` events.
 public final class BLETrackerScanner: NSObject, @unchecked Sendable {
     private enum Constants {
         static let queueLabel = "com.kiwi.tracker.ble.scanner"
         static let sampleBufferLimit = 32
+        static let monitorBufferLimit = 64
         static let enrollmentBufferLimit = 16
         static let enrollmentMinimumProximityRSSI: Double = -42.0
         static let enrollmentStrictCutoffRSSI: Double = -50.0
         static let enrollmentRequiredSamples = 5
         static let enrollmentWindowSeconds: TimeInterval = 3.0
         static let enrollmentIsolationMarginDBm: Double = 10.0
+        static let ambientStatsThrottleInterval: TimeInterval = 0.5
+        static let probedConnectedServiceUUIDs = ["FD44", "FEAA", "180F", "180A", "1802", "FFE0"]
     }
 
     private let bleQueue = DispatchQueue(label: Constants.queueLabel, qos: .userInitiated)
@@ -25,6 +57,10 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
 
     private var sessionMatcher: SessionTrackerMatcher?
     private var sampleContinuation: AsyncStream<TrackedBLESample>.Continuation?
+
+    private var signalMonitor: TrackerSignalSessionMonitor?
+    private var monitorContinuation: AsyncStream<BLESignalMonitorUpdate>.Continuation?
+    private var lastAmbientStatsYieldUptime: TimeInterval = 0
 
     private var enrollmentEvaluator: ProximityEnrollmentEvaluator?
     private var enrollmentLabel: String = "UGREEN FineTrack"
@@ -41,6 +77,79 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
 
     // MARK: - Public Async Streams
 
+    /// Streams post-pairing BLE events and live telemetry strictly for the selected tracker.
+    public func signalMonitorStream(
+        for fingerprint: TrackerFingerprint,
+        excludedPeripheralIDs: Set<UUID> = [],
+        excludedPayloadHexes: Set<String> = [],
+        includeNearbyDiagnosticCandidates: Bool = false
+    ) -> AsyncStream<BLESignalMonitorUpdate> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(Constants.monitorBufferLimit)) { continuation in
+            bleQueue.async { [weak self] in
+                guard let self else {
+                    continuation.finish()
+                    return
+                }
+                self.finishEnrollmentSession()
+                self.finishSampleSession()
+                self.finishMonitorSession()
+
+                let monitor = TrackerSignalSessionMonitor(
+                    fingerprint: fingerprint,
+                    excludedPeripheralIDs: excludedPeripheralIDs,
+                    excludedPayloadHexes: excludedPayloadHexes,
+                    includeNearbyDiagnosticCandidates: includeNearbyDiagnosticCandidates
+                )
+                self.signalMonitor = monitor
+                self.monitorContinuation = continuation
+                self.lastAmbientStatsYieldUptime = 0
+                self.startScanningIfPoweredOn()
+
+                continuation.yield(
+                    BLESignalMonitorUpdate(
+                        event: nil,
+                        stats: monitor.stats,
+                        updatedFingerprint: monitor.fingerprint,
+                        hardwareDiagnostics: self.snapshotHardwareDiagnostics(for: monitor.fingerprint)
+                    )
+                )
+            }
+
+            continuation.onTermination = { [weak self] _ in
+                guard let self else { return }
+                self.bleQueue.async {
+                    self.monitorContinuation = nil
+                    self.signalMonitor = nil
+                    self.stopScanningIfIdle()
+                }
+            }
+        }
+    }
+
+    public func setIncludeNearbyDiagnosticCandidates(_ enabled: Bool) {
+        bleQueue.async { [weak self] in
+            guard let self, var monitor = self.signalMonitor else { return }
+            monitor.includeNearbyDiagnosticCandidates = enabled
+            self.signalMonitor = monitor
+        }
+    }
+
+    public func resetSignalMonitorCounters() {
+        bleQueue.async { [weak self] in
+            guard let self, var monitor = self.signalMonitor else { return }
+            monitor.resetCounters()
+            self.signalMonitor = monitor
+            self.monitorContinuation?.yield(
+                BLESignalMonitorUpdate(
+                    event: nil,
+                    stats: monitor.stats,
+                    updatedFingerprint: monitor.fingerprint,
+                    hardwareDiagnostics: self.snapshotHardwareDiagnostics(for: monitor.fingerprint)
+                )
+            )
+        }
+    }
+
     /// Streams filtered `RSSISample` values for the selected tracker while ignoring other paired trackers.
     public func sampleStream(
         matching fingerprint: TrackerFingerprint,
@@ -54,6 +163,7 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
                     return
                 }
                 self.finishEnrollmentSession()
+                self.finishMonitorSession()
                 self.finishSampleSession()
 
                 self.sessionMatcher = SessionTrackerMatcher(
@@ -90,6 +200,7 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
                     return
                 }
                 self.finishSampleSession()
+                self.finishMonitorSession()
                 self.finishEnrollmentSession()
 
                 self.enrollmentLabel = trackerLabel
@@ -122,6 +233,7 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
         bleQueue.async { [weak self] in
             guard let self else { return }
             self.finishSampleSession()
+            self.finishMonitorSession()
             self.finishEnrollmentSession()
             self.centralManager?.stopScan()
         }
@@ -130,13 +242,19 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
     // MARK: - Queue-Isolated Lifecycle Helpers
 
     private var hasActiveStream: Bool {
-        sampleContinuation != nil || enrollmentContinuation != nil
+        sampleContinuation != nil || monitorContinuation != nil || enrollmentContinuation != nil
     }
 
     private func finishSampleSession() {
         sampleContinuation?.finish()
         sampleContinuation = nil
         sessionMatcher = nil
+    }
+
+    private func finishMonitorSession() {
+        monitorContinuation?.finish()
+        monitorContinuation = nil
+        signalMonitor = nil
     }
 
     private func finishEnrollmentSession() {
@@ -157,6 +275,60 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
         guard !hasActiveStream else { return }
         centralManager?.stopScan()
     }
+
+    private func snapshotHardwareDiagnostics(for fingerprint: TrackerFingerprint) -> BLEHardwareDiagnostics {
+        guard let centralManager else {
+            return BLEHardwareDiagnostics()
+        }
+
+        let stateLabel = Self.describeBluetoothState(centralManager.state)
+        let isPoweredOn = centralManager.state == .poweredOn
+        var isKnownInCache = false
+
+        if isPoweredOn, let targetUUID = fingerprint.activeSessionPeripheralID {
+            let cached = centralManager.retrievePeripherals(withIdentifiers: [targetUUID])
+            isKnownInCache = !cached.isEmpty
+        }
+
+        var connectedSummaries: [String] = []
+        if isPoweredOn {
+            let serviceUUIDs = Constants.probedConnectedServiceUUIDs.map { CBUUID(string: $0) }
+            let connected = centralManager.retrieveConnectedPeripherals(withServices: serviceUUIDs)
+            connectedSummaries = connected.map { peripheral in
+                let shortID = BLEManufacturerParser.formatShortHardwareID(peripheral.identifier)
+                let isTarget = peripheral.identifier == fingerprint.activeSessionPeripheralID
+                let nameSuffix = peripheral.name.map { " (\($0))" } ?? ""
+                return isTarget ? "\(shortID)\(nameSuffix) [CE TRACKER]" : "\(shortID)\(nameSuffix)"
+            }
+        }
+
+        return BLEHardwareDiagnostics(
+            bluetoothStateLabel: stateLabel,
+            isBluetoothPoweredOn: isPoweredOn,
+            isScanningActive: centralManager.isScanning,
+            isKnownToCoreBluetoothCache: isKnownInCache,
+            systemConnectedPeripheralsSummary: connectedSummaries
+        )
+    }
+
+    private static func describeBluetoothState(_ state: CBManagerState) -> String {
+        switch state {
+        case .poweredOn:
+            return "Activé (.poweredOn)"
+        case .poweredOff:
+            return "Désactivé (.poweredOff)"
+        case .unauthorized:
+            return "Accès refusé (.unauthorized)"
+        case .unsupported:
+            return "Non supporté (.unsupported)"
+        case .resetting:
+            return "Réinitialisation (.resetting)"
+        case .unknown:
+            return "Initialisation (.unknown)"
+        @unknown default:
+            return "État inconnu"
+        }
+    }
 }
 
 // MARK: - CBCentralManagerDelegate
@@ -166,8 +338,28 @@ extension BLETrackerScanner: CBCentralManagerDelegate {
         switch central.state {
         case .poweredOn where hasActiveStream:
             startScanningIfPoweredOn()
+            if let monitor = signalMonitor, let continuation = monitorContinuation {
+                continuation.yield(
+                    BLESignalMonitorUpdate(
+                        event: nil,
+                        stats: monitor.stats,
+                        updatedFingerprint: monitor.fingerprint,
+                        hardwareDiagnostics: snapshotHardwareDiagnostics(for: monitor.fingerprint)
+                    )
+                )
+            }
         default:
             central.stopScan()
+            if let monitor = signalMonitor, let continuation = monitorContinuation {
+                continuation.yield(
+                    BLESignalMonitorUpdate(
+                        event: nil,
+                        stats: monitor.stats,
+                        updatedFingerprint: monitor.fingerprint,
+                        hardwareDiagnostics: snapshotHardwareDiagnostics(for: monitor.fingerprint)
+                    )
+                )
+            }
         }
     }
 
@@ -177,15 +369,18 @@ extension BLETrackerScanner: CBCentralManagerDelegate {
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         let packet = Self.makePacket(
             from: peripheral,
             advertisementData: advertisementData,
             rssi: RSSI.doubleValue,
-            timestamp: ProcessInfo.processInfo.systemUptime
+            timestamp: nowUptime
         )
 
         if enrollmentEvaluator != nil, enrollmentContinuation != nil {
             processEnrollmentPacket(packet)
+        } else if signalMonitor != nil, monitorContinuation != nil {
+            processSignalMonitorPacket(packet, nowUptime: nowUptime)
         } else if sessionMatcher != nil, sampleContinuation != nil {
             processTrackingPacket(packet)
         }
@@ -198,14 +393,32 @@ extension BLETrackerScanner: CBCentralManagerDelegate {
         timestamp: TimeInterval
     ) -> BLEAdvertisementPacket {
         let manufacturerData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
-        let serviceUUIDs = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?.map(\.uuidString) ?? []
+
+        let primaryServices = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?.map(\.uuidString) ?? []
+        let overflowServices = (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID])?.map(\.uuidString) ?? []
+        let mergedServices = Array(Set(primaryServices + overflowServices)).sorted()
+
+        var serviceDataHex: [String: String] = [:]
+        if let rawServiceData = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data] {
+            for (uuid, data) in rawServiceData {
+                if let formatted = BLEManufacturerParser.formatGroupedHex(data) {
+                    serviceDataHex[uuid.uuidString.uppercased()] = formatted
+                }
+            }
+        }
+
         let localName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
+        let isConnectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue
+        let txPowerLevel = (advertisementData[CBAdvertisementDataTxPowerLevelKey] as? NSNumber)?.intValue
 
         return BLEAdvertisementPacket(
             peripheralID: peripheral.identifier,
             localName: localName,
             manufacturerData: manufacturerData,
-            serviceUUIDs: serviceUUIDs,
+            serviceUUIDs: mergedServices,
+            serviceDataHex: serviceDataHex,
+            isConnectable: isConnectable,
+            txPowerLevel: txPowerLevel,
             rssi: rssi,
             timestamp: timestamp
         )
@@ -224,6 +437,34 @@ extension BLETrackerScanner: CBCentralManagerDelegate {
         if case .enrolled = status {
             finishEnrollmentSession()
             stopScanningIfIdle()
+        }
+    }
+
+    private func processSignalMonitorPacket(_ packet: BLEAdvertisementPacket, nowUptime: TimeInterval) {
+        guard var monitor = signalMonitor, let continuation = monitorContinuation else { return }
+        let matchedEvent = monitor.ingest(packet, receivedAt: Date())
+        signalMonitor = monitor
+
+        if let matchedEvent {
+            lastAmbientStatsYieldUptime = nowUptime
+            continuation.yield(
+                BLESignalMonitorUpdate(
+                    event: matchedEvent,
+                    stats: monitor.stats,
+                    updatedFingerprint: monitor.fingerprint,
+                    hardwareDiagnostics: snapshotHardwareDiagnostics(for: monitor.fingerprint)
+                )
+            )
+        } else if (nowUptime - lastAmbientStatsYieldUptime) >= Constants.ambientStatsThrottleInterval {
+            lastAmbientStatsYieldUptime = nowUptime
+            continuation.yield(
+                BLESignalMonitorUpdate(
+                    event: nil,
+                    stats: monitor.stats,
+                    updatedFingerprint: monitor.fingerprint,
+                    hardwareDiagnostics: snapshotHardwareDiagnostics(for: monitor.fingerprint)
+                )
+            )
         }
     }
 

@@ -7,7 +7,8 @@ import simd
 /// Main UI coordinator managing:
 /// 1. Multi-tracker pairing & catalog persistence (`TrackerCatalog`)
 /// 2. Tracker selection & detailed inspection
-/// 3. Real-time ARKit 15 Hz reprojection + live BLE signal fusion when the user taps "Localiser"
+/// 3. Post-pairing live BLE Signal & Event Monitor (`TrackerSignalMonitorView`, active focus)
+/// 4. ARKit + Compass pipeline (set aside while validating raw tracker BLE signaling)
 @Observable
 @MainActor
 public final class RadarSessionViewModel {
@@ -17,6 +18,7 @@ public final class RadarSessionViewModel {
         static let requiredCalibrationMeters: Float = 1.5
         static let initialCalibrationRSSI: Double = -95.0
         static let findMyAppURLString = "findmy://"
+        static let maxStoredSignalEvents: Int = 150
 
         static let defaultCalibrationTrackingMode: TrackingMode = .bleCalibrationWalk(
             walkedMeters: 0,
@@ -45,6 +47,7 @@ public final class RadarSessionViewModel {
     private var handoffMachine = HybridTrackingStateMachine()
 
     private var bleTask: Task<Void, Never>?
+    private var signalMonitorTask: Task<Void, Never>?
     private var poseTask: Task<Void, Never>?
     private var gpsTask: Task<Void, Never>?
     private var enrollmentTask: Task<Void, Never>?
@@ -53,6 +56,17 @@ public final class RadarSessionViewModel {
     // MARK: - Observable State
 
     public private(set) var catalog: TrackerCatalog
+
+    /// Dedicated Post-Pairing BLE Signal & Event Monitor mode (Compass/AR set aside)
+    public private(set) var isSignalMonitorActive: Bool = false
+    public private(set) var isSignalStreamPaused: Bool = false
+    public private(set) var includeNearbyDiagnosticCandidates: Bool = false
+    public private(set) var receivedSignalEvents: [TrackerSignalEvent] = []
+    public private(set) var signalSessionStats = TrackerSignalSessionStats()
+    public private(set) var bleHardwareDiagnostics = BLEHardwareDiagnostics()
+    public private(set) var lastEventFlashToken: Int = 0
+
+    /// Legacy AR + Compass mode (kept set aside per user request)
     public private(set) var isLocatingActive: Bool = false
 
     public private(set) var userCoordinate: GeoCoordinate?
@@ -107,7 +121,8 @@ public final class RadarSessionViewModel {
     }
 
     public func deleteTracker(_ trackerID: UUID) {
-        if isLocatingActive && selectedTracker?.id == trackerID {
+        if (isLocatingActive || isSignalMonitorActive) && selectedTracker?.id == trackerID {
+            stopSignalMonitoringAndReturnHome()
             stopLocalizationAndReturnHome()
         }
         catalog.remove(trackerID: trackerID)
@@ -128,6 +143,8 @@ public final class RadarSessionViewModel {
     public func startProximityEnrollment(label: String, iconName: String) {
         bleTask?.cancel()
         bleTask = nil
+        signalMonitorTask?.cancel()
+        signalMonitorTask = nil
         enrollmentTask?.cancel()
         enrollmentStatus = .waitingForCloseProximity(closestCandidate: nil)
 
@@ -159,18 +176,130 @@ public final class RadarSessionViewModel {
         enrollmentTask?.cancel()
         enrollmentTask = nil
         bleScanner.stopAll()
-        if isLocatingActive {
+        if isSignalMonitorActive {
+            startSignalMonitorPipeline()
+        } else if isLocatingActive {
             startBLEPipeline()
         }
     }
 
-    // MARK: - Active AR + BLE Localization ("Localiser")
+    // MARK: - Post-Pairing Live BLE Signal & Event Monitor (Active Primary Mode)
+
+    public func beginSignalMonitoringForSelectedTracker() {
+        guard selectedTracker != nil else { return }
+        stopAllSensors()
+
+        isLocatingActive = false
+        isSignalStreamPaused = false
+        includeNearbyDiagnosticCandidates = false
+        receivedSignalEvents.removeAll()
+        signalSessionStats = TrackerSignalSessionStats()
+        bleHardwareDiagnostics = BLEHardwareDiagnostics()
+        isSignalMonitorActive = true
+
+        startSignalMonitorPipeline()
+    }
+
+    public func beginSignalMonitoring(trackerID: UUID) {
+        selectTracker(trackerID)
+        beginSignalMonitoringForSelectedTracker()
+    }
+
+    public func stopSignalMonitoringAndReturnHome() {
+        signalMonitorTask?.cancel()
+        signalMonitorTask = nil
+        bleScanner.stopAll()
+        isSignalMonitorActive = false
+        isSignalStreamPaused = false
+    }
+
+    public func toggleSignalMonitorPause() {
+        isSignalStreamPaused.toggle()
+    }
+
+    public func clearSignalMonitorEvents() {
+        receivedSignalEvents.removeAll()
+        signalSessionStats = TrackerSignalSessionStats()
+        bleScanner.resetSignalMonitorCounters()
+    }
+
+    public func setDiagnosticCandidatesEnabled(_ enabled: Bool) {
+        includeNearbyDiagnosticCandidates = enabled
+        bleScanner.setIncludeNearbyDiagnosticCandidates(enabled)
+    }
+
+    /// Explicitly re-binds the selected tracker to a candidate event observed in diagnostic mode (e.g. after MAC rotation).
+    public func rebindSelectedTrackerToCandidate(_ event: TrackerSignalEvent) {
+        guard let activeID = selectedTracker?.id else { return }
+        catalog.rebindPeripheral(
+            event.peripheralID,
+            payloadHex: event.rotatingPayloadHex,
+            timestamp: event.uptimeTimestamp,
+            for: activeID
+        )
+        persistCatalog()
+        includeNearbyDiagnosticCandidates = false
+        receivedSignalEvents.removeAll()
+        signalSessionStats = TrackerSignalSessionStats()
+        startSignalMonitorPipeline()
+    }
+
+    public func exportSignalDiagnosticReport() -> String {
+        var lines: [String] = []
+        lines.append("=== PulseFind — Journal de Signalisation BLE Post-Appairage ===")
+        lines.append("Date export : \(Date().formatted(date: .numeric, time: .standard))")
+
+        if let tracker = selectedTracker {
+            lines.append("Tracker : \(tracker.label) (\(tracker.shortHardwareID))")
+            lines.append("UUID CBPeripheral : \(tracker.activeSessionPeripheralID?.uuidString ?? "nil")")
+            lines.append("Company ID : \(tracker.companyIDHexString) | Type : \(tracker.payloadTypeHexString) | Longueur : \(tracker.payloadLength.map(String.init) ?? "nil")")
+            lines.append("Payload Hex enregistré : \(tracker.lastPayloadFingerprintHex ?? "nil")")
+            lines.append("Services BLE : \(tracker.serviceUUIDs.isEmpty ? "aucun" : tracker.serviceUUIDs.joined(separator: ", "))")
+            if let rssiAtPairing = tracker.enrolledRSSIAtPairing {
+                lines.append(String(format: "RSSI à l'appairage : %.0f dBm", rssiAtPairing))
+            }
+        }
+
+        lines.append("--- État Radio & Statistiques ---")
+        lines.append("Bluetooth iPhone : \(bleHardwareDiagnostics.bluetoothStateLabel) | Scan actif : \(bleHardwareDiagnostics.isScanningActive ? "Oui" : "Non")")
+        lines.append("Périphériques GATT connectés système : \(bleHardwareDiagnostics.systemConnectedPeripheralsSummary.isEmpty ? "aucun" : bleHardwareDiagnostics.systemConnectedPeripheralsSummary.joined(separator: ", "))")
+        lines.append("Événements reçus du tracker : \(signalSessionStats.matchedEventCount)")
+        lines.append("Trames BLE ambiantes vues : \(signalSessionStats.totalAmbientValidPacketsSeen) (Continuity Mac/iOS filtrées : \(signalSessionStats.filteredAppleContinuityPackets), Autres trackers appairés ignorés : \(signalSessionStats.ignoredOtherPairedTrackerPackets))")
+
+        lines.append("--- Derniers événements reçus (max 30) ---")
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+
+        for event in receivedSignalEvents.prefix(30) {
+            let timeStr = formatter.string(from: event.receivedAt)
+            let dtStr = event.deltaSincePreviousSeconds.map { String(format: "+%.2fs", $0) } ?? "initial"
+            let hexStr = event.rawManufacturerHex ?? "nil"
+            let svcStr = event.serviceUUIDs.isEmpty ? "[]" : "[\(event.serviceUUIDs.joined(separator: ","))]"
+            lines.append(
+                String(
+                    format: "#%d [%@ | %@] %@ | Brut %.0f dBm (Lissé %.1f dBm) | %@ | %@ | Mfg=%@ | Svc=%@",
+                    event.sequenceNumber,
+                    timeStr,
+                    dtStr,
+                    event.shortID,
+                    event.rawRSSI,
+                    event.smoothedRSSI,
+                    event.matchKind.badgeTitle,
+                    event.frameDescription,
+                    hexStr,
+                    svcStr
+                )
+            )
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Active AR + BLE Localization (Set Aside for Now)
 
     public func beginLocatingSelectedTracker() {
         guard let activeTracker = selectedTracker else { return }
         stopSimulation()
 
-        // Always create a brand-new TrilaterationEngine with zero spatial memory of initial pairing
         engine = Self.makeEngine(for: activeTracker)
         handoffMachine = HybridTrackingStateMachine()
         guidanceState = .awaitingSignal
@@ -207,6 +336,8 @@ public final class RadarSessionViewModel {
     public func stopAllSensors() {
         bleTask?.cancel()
         bleTask = nil
+        signalMonitorTask?.cancel()
+        signalMonitorTask = nil
         poseTask?.cancel()
         poseTask = nil
         gpsTask?.cancel()
@@ -334,8 +465,44 @@ public final class RadarSessionViewModel {
         isSimulationRunning = false
     }
 
-    /// Reprojects the estimated tracker location into camera space at 15 Hz so the compass arrow
-    /// rotates smoothly in real time as the user turns or walks with their iPhone.
+    private func startSignalMonitorPipeline() {
+        signalMonitorTask?.cancel()
+        guard let activeTracker = selectedTracker else { return }
+        let excludedIDs = catalog.excludedPeripheralIDs(except: activeTracker.id)
+        let excludedPayloads = catalog.excludedPayloadHexes(except: activeTracker.id)
+        let includeCandidates = includeNearbyDiagnosticCandidates
+
+        signalMonitorTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let stream = self.bleScanner.signalMonitorStream(
+                for: activeTracker,
+                excludedPeripheralIDs: excludedIDs,
+                excludedPayloadHexes: excludedPayloads,
+                includeNearbyDiagnosticCandidates: includeCandidates
+            )
+            for await update in stream {
+                if Task.isCancelled { break }
+                self.bleHardwareDiagnostics = update.hardwareDiagnostics
+
+                if !self.isSignalStreamPaused {
+                    self.signalSessionStats = update.stats
+                    if let event = update.event {
+                        self.receivedSignalEvents.insert(event, at: 0)
+                        if self.receivedSignalEvents.count > Constants.maxStoredSignalEvents {
+                            self.receivedSignalEvents.removeLast(
+                                self.receivedSignalEvents.count - Constants.maxStoredSignalEvents
+                            )
+                        }
+                        if event.matchKind.isConfirmedPairedTracker {
+                            self.lastEventFlashToken &+= 1
+                            self.persistRotatedFingerprintIfNeeded(update.updatedFingerprint)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func startPoseReprojectionPipeline() {
         poseTask?.cancel()
         poseTask = Task { @MainActor [weak self] in
@@ -378,7 +545,6 @@ public final class RadarSessionViewModel {
                 } else if !self.arPoseProvider.isWorldTrackingSupported {
                     resolvedTransform = matrix_identity_float4x4
                 } else {
-                    // Wait until ARKit finishes initializing its world coordinate origin (~0.3s)
                     continue
                 }
 

@@ -192,4 +192,212 @@ struct BLEFingerprintTests {
         #expect(rotatedSample?.rssi == -64.0)
         #expect(matcher.fingerprint.activeSessionPeripheralID == rotatedUUID)
     }
+
+    @Test("Ignores MacBook / iPhone Apple Continuity frames (0x10 Nearby Info, 0x0C Handoff) during pairing and tracking")
+    func ignoresMacBookAndPhoneContinuityFrames() {
+        var evaluator = ProximityEnrollmentEvaluator()
+        let macBookID = UUID()
+        let macNearbyInfoPayload = Data([0x4C, 0x00, 0x10, 0x05, 0x0B, 0x1C, 0x01, 0x02, 0x03])
+        let macHandoffPayload = Data([0x4C, 0x00, 0x0C, 0x0E, 0x01, 0x02, 0x03, 0x04])
+
+        // Even right next to the phone at -33 dBm, MacBook Continuity packets MUST be completely ignored
+        let status1 = evaluator.ingest(
+            BLEAdvertisementPacket(peripheralID: macBookID, manufacturerData: macNearbyInfoPayload, rssi: -33.0, timestamp: 1.0)
+        )
+        let status2 = evaluator.ingest(
+            BLEAdvertisementPacket(peripheralID: macBookID, manufacturerData: macHandoffPayload, rssi: -34.0, timestamp: 1.2)
+        )
+
+        #expect(status1 == .waitingForCloseProximity(closestCandidate: nil))
+        #expect(status2 == .waitingForCloseProximity(closestCandidate: nil))
+    }
+
+    @Test("Prevents startup UUID hijacking before the bound tracker has emitted at least once in the session")
+    func preventsStartupHijackingBeforeHearingBoundTracker() {
+        let pairedTrackerID = UUID()
+        let unrelatedNearbyDeviceID = UUID()
+
+        let fingerprint = TrackerFingerprint(
+            label: "Sac à dos",
+            companyID: 0x004C,
+            payloadType: 0x12,
+            payloadLength: 0x19,
+            lastPayloadFingerprintHex: "10AABBCC",
+            serviceUUIDs: ["FD44"],
+            hasExplicitManufacturerData: true,
+            activeSessionPeripheralID: pairedTrackerID,
+            lastSeenTimestamp: 100.0
+        )
+
+        var matcher = SessionTrackerMatcher(fingerprint: fingerprint)
+
+        // 15 seconds after pairing (t = 115.0), user opens tracking; another device emits BEFORE pairedTrackerID
+        let hijackedSample = matcher.accept(
+            BLEAdvertisementPacket(
+                peripheralID: unrelatedNearbyDeviceID,
+                manufacturerData: secondTrackerPayload,
+                serviceUUIDs: ["FD44"],
+                rssi: -58.0,
+                timestamp: 115.0
+            )
+        )
+
+        #expect(hijackedSample == nil)
+        #expect(matcher.fingerprint.activeSessionPeripheralID == pairedTrackerID)
+    }
+
+    @Test("Short 2-byte Find My Nearby payload (0x12 len 0x02) does not falsely exclude a second tracker")
+    func shortNearbyPayloadDoesNotBlockSecondTracker() {
+        let tracker1ID = UUID()
+        let tracker2ID = UUID()
+        let nearbyShortPayload = Data([0x4C, 0x00, 0x12, 0x02, 0x00, 0x00])
+
+        var catalog = TrackerCatalog()
+        catalog.addOrUpdate(
+            TrackerFingerprint(
+                label: "Tracker 1",
+                companyID: 0x004C,
+                payloadType: 0x12,
+                payloadLength: 0x02,
+                lastPayloadFingerprintHex: "0000",
+                hasExplicitManufacturerData: true,
+                activeSessionPeripheralID: tracker1ID
+            )
+        )
+
+        var evaluator = ProximityEnrollmentEvaluator(
+            excludedPeripheralIDs: catalog.excludedPeripheralIDs(),
+            excludedPayloadHexes: catalog.excludedPayloadHexes()
+        )
+
+        let status = evaluator.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: tracker2ID,
+                manufacturerData: nearbyShortPayload,
+                rssi: -36.0,
+                timestamp: 2.0
+            )
+        )
+
+        guard case let .collecting(candidate) = status else {
+            Issue.record("Expected Tracker #2 with short Nearby payload to be accepted, got \(status)")
+            return
+        }
+        #expect(candidate.peripheralID == tracker2ID)
+    }
+
+    @Test("TrackerSignalSessionMonitor logs strict post-pairing events, intervals, RSSI stats, and filters ambient noise")
+    func signalMonitorStreamsStrictEventsAndTelemetry() {
+        let targetID = UUID()
+        let otherPairedID = UUID()
+        let macBookID = UUID()
+        let unknownNearbyTrackerID = UUID()
+
+        let targetTracker = TrackerFingerprint(
+            label: "Mes Clés UGREEN",
+            companyID: 0x004C,
+            payloadType: 0x12,
+            payloadLength: 0x19,
+            lastPayloadFingerprintHex: "10AABBCC",
+            serviceUUIDs: ["FD44"],
+            hasExplicitManufacturerData: true,
+            activeSessionPeripheralID: targetID
+        )
+
+        var monitor = TrackerSignalSessionMonitor(
+            fingerprint: targetTracker,
+            excludedPeripheralIDs: [otherPairedID],
+            excludedPayloadHexes: ["10DEADFF"],
+            includeNearbyDiagnosticCandidates: false
+        )
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 1. MacBook Continuity packet -> filtered out
+        let macEvent = monitor.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: macBookID,
+                manufacturerData: Data([0x4C, 0x00, 0x10, 0x05, 0x01, 0x02, 0x03]),
+                rssi: -44.0,
+                timestamp: 10.0
+            ),
+            receivedAt: t0
+        )
+        #expect(macEvent == nil)
+        #expect(monitor.stats.filteredAppleContinuityPackets == 1)
+
+        // 2. Other paired tracker packet -> ignored & counted
+        let otherPairedEvent = monitor.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: otherPairedID,
+                manufacturerData: secondTrackerPayload,
+                rssi: -49.0,
+                timestamp: 10.2
+            ),
+            receivedAt: t0
+        )
+        #expect(otherPairedEvent == nil)
+        #expect(monitor.stats.ignoredOtherPairedTrackerPackets == 1)
+
+        // 3. First event from our paired tracker (#1)
+        let event1 = monitor.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: targetID,
+                manufacturerData: appleOfflineFindingPayload,
+                serviceUUIDs: ["FD44"],
+                isConnectable: true,
+                rssi: -52.0,
+                timestamp: 11.0
+            ),
+            receivedAt: t0.addingTimeInterval(1.0)
+        )
+        #expect(event1?.sequenceNumber == 1)
+        #expect(event1?.matchKind == .exactPeripheralUUID)
+        #expect(event1?.deltaSincePreviousSeconds == nil)
+        #expect(event1?.rawRSSI == -52.0)
+
+        // 4. Second event 2.0s later when tracker moves closer (-43 dBm)
+        let event2 = monitor.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: targetID,
+                manufacturerData: appleOfflineFindingPayload,
+                serviceUUIDs: ["FD44"],
+                isConnectable: true,
+                rssi: -43.0,
+                timestamp: 13.0
+            ),
+            receivedAt: t0.addingTimeInterval(3.0)
+        )
+        #expect(event2?.sequenceNumber == 2)
+        #expect(event2?.deltaSincePreviousSeconds == 2.0)
+        #expect(monitor.stats.matchedEventCount == 2)
+        #expect(monitor.stats.minRSSI == -52.0)
+        #expect(monitor.stats.maxRSSI == -43.0)
+        #expect(monitor.stats.latestIntervalSeconds == 2.0)
+
+        // 5. Unbound tracker ignored when diagnostic mode is OFF, surfaced when diagnostic mode is ON
+        let hiddenDiag = monitor.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: unknownNearbyTrackerID,
+                manufacturerData: Data([0x4C, 0x00, 0x12, 0x02, 0x00, 0x01]),
+                rssi: -60.0,
+                timestamp: 13.5
+            ),
+            receivedAt: t0.addingTimeInterval(3.5)
+        )
+        #expect(hiddenDiag == nil)
+
+        monitor.includeNearbyDiagnosticCandidates = true
+        let visibleDiag = monitor.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: unknownNearbyTrackerID,
+                manufacturerData: Data([0x4C, 0x00, 0x12, 0x02, 0x00, 0x01]),
+                rssi: -60.0,
+                timestamp: 14.0
+            ),
+            receivedAt: t0.addingTimeInterval(4.0)
+        )
+        #expect(visibleDiag?.matchKind == .nearbyDiagnosticCandidate)
+        #expect(monitor.stats.matchedEventCount == 2) // Strict count remains untouched
+    }
 }

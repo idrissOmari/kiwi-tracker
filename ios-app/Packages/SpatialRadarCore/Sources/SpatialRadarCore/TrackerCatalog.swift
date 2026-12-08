@@ -13,6 +13,7 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
     public let payloadLength: Int?
     public var lastPayloadFingerprintHex: String?
     public let serviceUUIDs: [String]
+    public var hasExplicitManufacturerData: Bool?
     public let calibratedTxPowerAt1m: Double
     public var enrolledRSSIAtPairing: Double?
     public var activeSessionPeripheralID: UUID?
@@ -29,6 +30,7 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
         payloadLength: Int? = nil,
         lastPayloadFingerprintHex: String? = nil,
         serviceUUIDs: [String] = [DecodedManufacturerSignature.findMyServiceUUID],
+        hasExplicitManufacturerData: Bool? = nil,
         calibratedTxPowerAt1m: Double = LogDistanceRadioModel.defaultTxPowerAt1m,
         enrolledRSSIAtPairing: Double? = nil,
         activeSessionPeripheralID: UUID? = nil,
@@ -44,6 +46,7 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
         self.payloadLength = payloadLength
         self.lastPayloadFingerprintHex = lastPayloadFingerprintHex
         self.serviceUUIDs = serviceUUIDs.map { $0.uppercased() }
+        self.hasExplicitManufacturerData = hasExplicitManufacturerData
         self.calibratedTxPowerAt1m = calibratedTxPowerAt1m
         self.enrolledRSSIAtPairing = enrolledRSSIAtPairing
         self.activeSessionPeripheralID = activeSessionPeripheralID
@@ -58,12 +61,25 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
     }
 
     public var companyIDHexString: String {
-        String(format: "0x%04X", companyID)
+        if hasExplicitManufacturerData == false {
+            return "Aucune (Services BLE)"
+        }
+        return String(format: "0x%04X", companyID)
     }
 
     public var payloadTypeHexString: String {
         guard let payloadType else { return "—" }
         return String(format: "0x%02X", payloadType)
+    }
+
+    /// Detects if an older saved profile accidentally captured a Mac/iPad/Watch Continuity frame (e.g. 0x10 Nearby Info).
+    public var isLikelyNonTrackerContinuityProfile: Bool {
+        guard companyID == DecodedManufacturerSignature.appleCompanyID,
+              let payloadType,
+              !serviceUUIDs.contains(DecodedManufacturerSignature.findMyServiceUUID) else {
+            return false
+        }
+        return DecodedManufacturerSignature.nonTrackerAppleContinuityTypes.contains(payloadType)
     }
 
     public static func ugreenFineTrackDefault(label: String = "UGREEN FineTrack") -> TrackerFingerprint {
@@ -74,12 +90,17 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
             payloadType: DecodedManufacturerSignature.findMyOfflineFindingType,
             payloadLength: nil,
             serviceUUIDs: [DecodedManufacturerSignature.findMyServiceUUID],
+            hasExplicitManufacturerData: true,
             calibratedTxPowerAt1m: LogDistanceRadioModel.defaultTxPowerAt1m
         )
     }
 
     public func matchesSignature(of packet: BLEAdvertisementPacket) -> Bool {
-        if let decoded = BLEManufacturerParser.decode(packet.manufacturerData) {
+        guard !BLEManufacturerParser.isKnownNonTrackerAppleContinuityDevice(packet) else {
+            return false
+        }
+        if hasExplicitManufacturerData != false,
+           let decoded = BLEManufacturerParser.decode(packet.manufacturerData) {
             return matchesManufacturerSignature(decoded)
         }
         guard !serviceUUIDs.isEmpty else { return false }
@@ -88,6 +109,10 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
 
     private func matchesManufacturerSignature(_ decoded: DecodedManufacturerSignature) -> Bool {
         guard decoded.companyID == companyID else { return false }
+        // Prevent wildcard matching every Apple 0x004C device when payloadType was absent at pairing
+        if companyID == DecodedManufacturerSignature.appleCompanyID && payloadType == nil {
+            return false
+        }
         if let expectedType = payloadType,
            let actualType = decoded.payloadType,
            expectedType != actualType {
@@ -164,6 +189,20 @@ public struct TrackerCatalog: Codable, Sendable, Equatable {
         trackers[index].targetCoordinate = coordinate
     }
 
+    public mutating func rebindPeripheral(
+        _ newPeripheralID: UUID,
+        payloadHex: String?,
+        timestamp: TimeInterval,
+        for trackerID: UUID
+    ) {
+        guard let index = trackers.firstIndex(where: { $0.id == trackerID }) else { return }
+        trackers[index].activeSessionPeripheralID = newPeripheralID
+        if BLEManufacturerParser.isUniquePayloadFingerprintHex(payloadHex) {
+            trackers[index].lastPayloadFingerprintHex = payloadHex
+        }
+        trackers[index].lastSeenTimestamp = timestamp
+    }
+
     /// Returns active BLE peripheral UUIDs belonging to all other paired trackers so their signals are ignored.
     public func excludedPeripheralIDs(except trackerID: UUID? = nil) -> Set<UUID> {
         Set(
@@ -174,14 +213,14 @@ public struct TrackerCatalog: Codable, Sendable, Equatable {
         )
     }
 
-    /// Returns Find My rotating payload hex signatures belonging to already paired trackers.
+    /// Returns unique Find My rotating payload hex signatures (>= 4 bytes) belonging to already paired trackers.
     public func excludedPayloadHexes(except trackerID: UUID? = nil) -> Set<String> {
         Set(
             trackers
                 .lazy
                 .filter { $0.id != trackerID }
                 .compactMap(\.lastPayloadFingerprintHex)
-                .filter { !$0.isEmpty }
+                .filter { BLEManufacturerParser.isUniquePayloadFingerprintHex($0) }
         )
     }
 }

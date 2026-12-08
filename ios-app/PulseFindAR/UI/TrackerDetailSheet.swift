@@ -159,10 +159,10 @@ public struct TrackerDetailSheet: View {
                     let id = tracker.id
                     dismiss()
                     Task { @MainActor in
-                        viewModel.beginLocating(trackerID: id)
+                        viewModel.beginSignalMonitoring(trackerID: id)
                     }
                 } label: {
-                    Label("Localiser « \(tracker.label) » avec la caméra", systemImage: "location.viewfinder")
+                    Label("Voir les événements reçus en direct", systemImage: "dot.radiowaves.left.and.right")
                         .font(.headline)
                         .foregroundStyle(PulseFindTheme.emerald)
                 }

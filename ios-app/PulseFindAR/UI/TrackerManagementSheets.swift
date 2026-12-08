@@ -186,20 +186,34 @@ public struct ProximityEnrollmentSheet: View {
                 .foregroundStyle(.green)
                 .font(.headline)
 
-            Text("Il a été ajouté à votre liste et sélectionné.")
+            Text("Ouvrez maintenant le moniteur d'événements pour voir en direct toutes les trames Bluetooth reçues depuis ce tracker.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
             Button {
+                let pairedID = fingerprint.id
                 dismiss()
+                Task { @MainActor in
+                    viewModel.beginSignalMonitoring(trackerID: pairedID)
+                }
             } label: {
-                Text("Terminé — aller vers Mes Trackers")
+                Label("Voir les événements reçus en direct", systemImage: "dot.radiowaves.left.and.right")
                     .font(.headline)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 13)
             }
             .buttonStyle(.borderedProminent)
             .tint(.green)
+
+            Button {
+                dismiss()
+            } label: {
+                Text("Retourner vers Mes Trackers")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.bordered)
 
             Button {
                 suggestNextDefaultPreset()
@@ -245,20 +259,26 @@ private struct CandidateIdentityBadge: View {
     let candidate: DetectedCandidateInfo
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "cpu")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(PulseFindTheme.ionCyan)
-            Text("ID \(candidate.shortID)")
-                .font(.caption.monospaced().weight(.semibold))
-            if let companyHex = candidate.companyIDHex {
-                Text("• \(companyHex)")
-                    .font(.caption.monospaced())
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "cpu")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PulseFindTheme.ionCyan)
+                Text("ID \(candidate.shortID)")
+                    .font(.caption.monospaced().weight(.semibold))
+                if let companyHex = candidate.companyIDHex {
+                    Text("• \(companyHex)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(String(format: "%.0f dBm", candidate.averageRSSI))
+                    .font(.caption.monospacedDigit().weight(.medium))
                     .foregroundStyle(.secondary)
             }
-            Spacer()
-            Text(String(format: "%.0f dBm", candidate.averageRSSI))
-                .font(.caption.monospacedDigit().weight(.medium))
+
+            Text(candidate.frameDescription)
+                .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 10)

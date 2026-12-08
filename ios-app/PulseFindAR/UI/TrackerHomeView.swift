@@ -86,7 +86,7 @@ public struct TrackerHomeView: View {
             stepChevron
             WorkflowStepBadge(number: "2", title: "Choisir", isActive: hasTrackers, isCompleted: false)
             stepChevron
-            WorkflowStepBadge(number: "3", title: "Localiser", isActive: hasTrackers, isCompleted: false)
+            WorkflowStepBadge(number: "3", title: "Signaux", isActive: hasTrackers, isCompleted: false)
         }
         .padding(12)
         .frame(maxWidth: .infinity)
@@ -116,7 +116,7 @@ public struct TrackerHomeView: View {
                     .font(.title3.weight(.bold))
                     .foregroundStyle(.white)
 
-                Text("Commencez par appairer vos trackers UGREEN un par un en les approchant au contact de votre iPhone. Vous pourrez ensuite choisir lequel localiser avec la caméra et la flèche boussole.")
+                Text("Commencez par appairer vos trackers UGREEN un par un au contact de votre iPhone (< 5 cm). Vous pourrez ensuite inspecter en direct tous les événements Bluetooth reçus depuis chaque tracker.")
                     .font(.subheadline)
                     .foregroundStyle(Color.white.opacity(0.72))
                     .multilineTextAlignment(.center)
@@ -134,15 +134,6 @@ public struct TrackerHomeView: View {
                         in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                     )
                     .foregroundStyle(.black)
-            }
-
-            Button {
-                viewModel.beginDemoLocalization()
-            } label: {
-                Label("Tester la flèche boussole en mode démo", systemImage: "waveform.path.ecg")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(Color.white.opacity(0.70))
-                    .padding(.top, 4)
             }
         }
         .padding(24)
@@ -224,12 +215,12 @@ public struct TrackerHomeView: View {
             }
 
             Button {
-                viewModel.beginLocatingSelectedTracker()
+                viewModel.beginSignalMonitoringForSelectedTracker()
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "location.viewfinder")
+                    Image(systemName: "dot.radiowaves.left.and.right")
                         .font(.title3.weight(.bold))
-                    Text("Localiser « \(tracker.label) »")
+                    Text("Voir les signaux de « \(tracker.label) »")
                         .font(.headline)
                         .lineLimit(1)
                 }
