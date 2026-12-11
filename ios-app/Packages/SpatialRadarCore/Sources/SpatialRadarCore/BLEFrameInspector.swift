@@ -483,11 +483,21 @@ public enum BLEFrameInspector {
         if upper == "1812" {
             return "Clavier / Souris Bluetooth HID (NON-TRACKER)."
         }
+        if upper == "FE2C" {
+            return "Service Google Fast Pair / Find Hub (0xFE2C) : mode découvrable multi-réseaux des trackers compatibles (dont UGREEN Finder Pro)."
+        }
         return "Service GATT Bluetooth annoncé par le périphérique."
     }
 
     private static func explainServiceData(serviceUUID: String, hexValue: String) -> String {
         let upper = serviceUUID.uppercased()
+        let compactHex = hexValue.replacingOccurrences(of: " ", with: "").uppercased()
+        if upper == "FE2C" {
+            if compactHex == BLEManufacturerParser.ugreenFinderProFastPairModelID {
+                return "Model ID officiel 24-bit 0x00BFA7 = Tracker « UGREEN Finder Pro » certifié (mode découvrable)."
+            }
+            return "Identifiant de modèle 24-bit Google Fast Pair / Find Hub (0x\(compactHex))."
+        }
         if upper == "FD44" {
             return "Charge utile du service Apple Find My Network (état d'appairage / version protocole du tracker)."
         }
@@ -508,9 +518,10 @@ private extension String {
 // MARK: - Global Live BLE Frame Sniffer (Pre- & Post-Pairing Inspection)
 
 public enum GlobalBLESnifferFilter: String, Sendable, Equatable, CaseIterable {
+    case ugreenFinderProOnly = "UGREEN Finder Pro"
     case trackersOnly = "Trackers Find My"
-    case nearbyWithoutWearables = "Proches (hors WHOOP/Mac)"
-    case unfilteredAll = "Tout (Brut complet)"
+    case nearbyWithoutWearables = "Proches (hors WHOOP)"
+    case unfilteredAll = "Tout (Brut)"
 }
 
 public struct SniffedBLEFrameRecord: Sendable, Equatable, Identifiable {
@@ -596,6 +607,8 @@ public struct BLEGlobalPacketSniffer: Sendable {
         guard packet.rssi >= minimumRSSI else { return nil }
 
         switch filter {
+        case .ugreenFinderProOnly:
+            guard BLEManufacturerParser.isUGREENFinderPro(packet) else { return nil }
         case .trackersOnly:
             guard BLEManufacturerParser.isVerifiedTrackerSignature(packet) else { return nil }
         case .nearbyWithoutWearables:

@@ -5,12 +5,20 @@ import SpatialRadarCore
 public struct TrackedBLESample: Sendable, Equatable {
     public let sample: RSSISample
     public let updatedFingerprint: TrackerFingerprint
+    public let isGATTConnected: Bool
+
+    public init(sample: RSSISample, updatedFingerprint: TrackerFingerprint, isGATTConnected: Bool = false) {
+        self.sample = sample
+        self.updatedFingerprint = updatedFingerprint
+        self.isGATTConnected = isGATTConnected
+    }
 }
 
 public struct BLEHardwareDiagnostics: Sendable, Equatable {
     public var bluetoothStateLabel: String
     public var isBluetoothPoweredOn: Bool
     public var isScanningActive: Bool
+    public var isTargetGATTConnected: Bool
     public var isKnownToCoreBluetoothCache: Bool
     public var systemConnectedPeripheralsSummary: [String]
 
@@ -18,12 +26,14 @@ public struct BLEHardwareDiagnostics: Sendable, Equatable {
         bluetoothStateLabel: String = "Initialisation...",
         isBluetoothPoweredOn: Bool = false,
         isScanningActive: Bool = false,
+        isTargetGATTConnected: Bool = false,
         isKnownToCoreBluetoothCache: Bool = false,
         systemConnectedPeripheralsSummary: [String] = []
     ) {
         self.bluetoothStateLabel = bluetoothStateLabel
         self.isBluetoothPoweredOn = isBluetoothPoweredOn
         self.isScanningActive = isScanningActive
+        self.isTargetGATTConnected = isTargetGATTConnected
         self.isKnownToCoreBluetoothCache = isKnownToCoreBluetoothCache
         self.systemConnectedPeripheralsSummary = systemConnectedPeripheralsSummary
     }
@@ -59,15 +69,17 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
         static let snifferBufferLimit = 64
         static let enrollmentBufferLimit = 24
 
-        static let enrollmentMinimumProximityRSSI: Double = -50.0
-        static let enrollmentStrictCutoffRSSI: Double = -75.0
-        static let enrollmentRequiredSamples = 3
+        // Calibrated for UGREEN Finder Pro (-10 dBm TxPower -> ~ -57 dBm at < 1 m)
+        static let enrollmentMinimumProximityRSSI: Double = -62.0
+        static let enrollmentStrictCutoffRSSI: Double = -82.0
+        static let enrollmentRequiredSamples = 2
         static let enrollmentWindowSeconds: TimeInterval = 10.0
         static let enrollmentIsolationMarginDBm: Double = 8.0
 
         static let ambientStatsThrottleInterval: TimeInterval = 0.5
-        static let connectedRSSIPollIntervalSeconds: TimeInterval = 1.0
-        static let trackerConnectedServiceUUIDs = ["FD44", "FCB2", "1802", "FEAA"]
+        /// High-rate 4 Hz RSSI polling when actively GATT-connected to UGREEN Finder Pro (`kCBAdvDataIsConnectable = 1`)
+        static let connectedRSSIPollIntervalSeconds: TimeInterval = 0.28
+        static let trackerConnectedServiceUUIDs = ["FD44", "FCB2", "1802", "FEAA", "FE2C"]
     }
 
     private let bleQueue = DispatchQueue(label: Constants.queueLabel, qos: .userInitiated)
@@ -84,10 +96,11 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
     private var snifferContinuation: AsyncStream<BLEGlobalSnifferUpdate>.Continuation?
 
     private var enrollmentEvaluator: ProximityEnrollmentEvaluator?
-    private var enrollmentLabel: String = "UGREEN FineTrack"
+    private var enrollmentLabel: String = "UGREEN Finder Pro"
     private var enrollmentIconName: String = TrackerFingerprint.defaultIconName
     private var enrollmentContinuation: AsyncStream<BLEEnrollmentUpdate>.Continuation?
 
+    private var activeBoundTargetUUID: UUID?
     private var connectedTrackerPeripherals: [UUID: CBPeripheral] = [:]
     private var connectedRSSITimer: DispatchSourceTimer?
 
@@ -190,6 +203,7 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
                     excludedPayloadHexes: excludedPayloadHexes,
                     includeNearbyDiagnosticCandidates: includeNearbyDiagnosticCandidates
                 )
+                self.activeBoundTargetUUID = fingerprint.activeSessionPeripheralID
                 self.signalMonitor = monitor
                 self.monitorContinuation = continuation
                 self.lastAmbientStatsYieldUptime = 0
@@ -258,6 +272,7 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
                 self.finishSnifferSession()
                 self.finishSampleSession()
 
+                self.activeBoundTargetUUID = fingerprint.activeSessionPeripheralID
                 self.sessionMatcher = SessionTrackerMatcher(
                     fingerprint: fingerprint,
                     excludedPeripheralIDs: excludedPeripheralIDs,
@@ -284,6 +299,7 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
         trackerLabel: String,
         iconName: String,
         requireVerifiedTrackerSignature: Bool = true,
+        targetLocalNameFilter: String? = BLEManufacturerParser.ugreenFinderProLocalName,
         excludedPeripheralIDs: Set<UUID> = [],
         excludedPayloadHexes: Set<String> = []
     ) -> AsyncStream<BLEEnrollmentUpdate> {
@@ -298,6 +314,7 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
                 self.finishSnifferSession()
                 self.finishEnrollmentSession()
 
+                self.activeBoundTargetUUID = nil
                 self.enrollmentLabel = trackerLabel
                 self.enrollmentIconName = iconName
                 let evaluator = ProximityEnrollmentEvaluator(
@@ -309,6 +326,7 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
                     excludedPeripheralIDs: excludedPeripheralIDs,
                     excludedPayloadHexes: excludedPayloadHexes,
                     requireVerifiedTrackerSignature: requireVerifiedTrackerSignature,
+                    targetLocalNameFilter: targetLocalNameFilter,
                     manualConfirmationOnly: true
                 )
                 self.enrollmentEvaluator = evaluator
@@ -338,6 +356,21 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
         bleQueue.async { [weak self] in
             guard let self, var evaluator = self.enrollmentEvaluator else { return }
             evaluator.requireVerifiedTrackerSignature = required
+            evaluator.reset()
+            self.enrollmentEvaluator = evaluator
+            self.enrollmentContinuation?.yield(
+                BLEEnrollmentUpdate(
+                    status: .waitingForCloseProximity(closestCandidate: nil),
+                    snapshot: evaluator.currentSnapshot()
+                )
+            )
+        }
+    }
+
+    public func setEnrollmentTargetLocalNameFilter(_ localNameFilter: String?) {
+        bleQueue.async { [weak self] in
+            guard let self, var evaluator = self.enrollmentEvaluator else { return }
+            evaluator.targetLocalNameFilter = localNameFilter
             evaluator.reset()
             self.enrollmentEvaluator = evaluator
             self.enrollmentContinuation?.yield(
@@ -463,6 +496,27 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
 
     private func pollSystemConnectedFindMyTrackers() {
         guard hasActiveStream, let centralManager, centralManager.state == .poweredOn else { return }
+
+        // 1. Actively connect & poll readRSSI() at ~3.5 Hz on the bound connectable UGREEN Finder Pro
+        if let targetUUID = activeBoundTargetUUID {
+            if connectedTrackerPeripherals[targetUUID] == nil,
+               let cached = centralManager.retrievePeripherals(withIdentifiers: [targetUUID]).first {
+                cached.delegate = self
+                connectedTrackerPeripherals[targetUUID] = cached
+            }
+            if let boundPeripheral = connectedTrackerPeripherals[targetUUID] {
+                switch boundPeripheral.state {
+                case .connected:
+                    boundPeripheral.readRSSI()
+                case .disconnected:
+                    centralManager.connect(boundPeripheral, options: nil)
+                default:
+                    break
+                }
+            }
+        }
+
+        // 2. Also probe any system-connected tracker services
         let serviceUUIDs = Constants.trackerConnectedServiceUUIDs.map { CBUUID(string: $0) }
         let systemConnected = centralManager.retrieveConnectedPeripherals(withServices: serviceUUIDs)
 
@@ -515,21 +569,28 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
         let stateLabel = Self.describeBluetoothState(centralManager.state)
         let isPoweredOn = centralManager.state == .poweredOn
         var isKnownInCache = false
+        var isTargetConnected = false
 
         if isPoweredOn, let targetUUID = fingerprint.activeSessionPeripheralID {
             let cached = centralManager.retrievePeripherals(withIdentifiers: [targetUUID])
             isKnownInCache = !cached.isEmpty
+            if let tracked = connectedTrackerPeripherals[targetUUID] ?? cached.first {
+                isTargetConnected = (tracked.state == .connected)
+            }
         }
 
         var connectedSummaries: [String] = []
+        if isTargetConnected, let targetUUID = fingerprint.activeSessionPeripheralID {
+            let shortID = BLEManufacturerParser.formatShortHardwareID(targetUUID)
+            connectedSummaries.append("\(shortID) (Mode Connecté Privé 4 Hz)")
+        }
         if isPoweredOn {
             let serviceUUIDs = Constants.trackerConnectedServiceUUIDs.map { CBUUID(string: $0) }
             let connected = centralManager.retrieveConnectedPeripherals(withServices: serviceUUIDs)
-            connectedSummaries = connected.map { peripheral in
+            for peripheral in connected where peripheral.identifier != fingerprint.activeSessionPeripheralID {
                 let shortID = BLEManufacturerParser.formatShortHardwareID(peripheral.identifier)
-                let isTarget = peripheral.identifier == fingerprint.activeSessionPeripheralID
                 let nameSuffix = peripheral.name.map { " (\($0))" } ?? ""
-                return isTarget ? "\(shortID)\(nameSuffix) [CE TRACKER]" : "\(shortID)\(nameSuffix)"
+                connectedSummaries.append("\(shortID)\(nameSuffix)")
             }
         }
 
@@ -537,6 +598,7 @@ public final class BLETrackerScanner: NSObject, @unchecked Sendable {
             bluetoothStateLabel: stateLabel,
             isBluetoothPoweredOn: isPoweredOn,
             isScanningActive: centralManager.isScanning,
+            isTargetGATTConnected: isTargetConnected,
             isKnownToCoreBluetoothCache: isKnownInCache,
             systemConnectedPeripheralsSummary: connectedSummaries
         )
@@ -596,6 +658,18 @@ extension BLETrackerScanner: CBCentralManagerDelegate, CBPeripheralDelegate {
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         peripheral.delegate = self
         peripheral.readRSSI()
+        yieldCurrentStateSnapshots()
+    }
+
+    public func centralManager(
+        _ central: CBCentralManager,
+        didDisconnectPeripheral peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        yieldCurrentStateSnapshots()
+        if hasActiveStream, peripheral.identifier == activeBoundTargetUUID, central.state == .poweredOn {
+            central.connect(peripheral, options: nil)
+        }
     }
 
     public func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
@@ -603,12 +677,12 @@ extension BLETrackerScanner: CBCentralManagerDelegate, CBPeripheralDelegate {
         let nowUptime = ProcessInfo.processInfo.systemUptime
         let packet = BLEAdvertisementPacket(
             peripheralID: peripheral.identifier,
-            localName: peripheral.name,
-            serviceUUIDs: [DecodedManufacturerSignature.findMyServiceUUID],
+            localName: peripheral.name ?? BLEManufacturerParser.ugreenFinderProLocalName,
+            serviceUUIDs: [BLEManufacturerParser.googleFastPairServiceUUID],
             rawAdvertisementEntries: [
-                "Source": "Connexion GATT système active (readRSSI)",
+                "Mode": "Connecté Privé GATT (~3.5 Hz readRSSI — invisible aux autres téléphones)",
                 "CBPeripheral.identifier": peripheral.identifier.uuidString,
-                "CBPeripheral.name": peripheral.name ?? "(aucun)"
+                "CBPeripheral.name": peripheral.name ?? BLEManufacturerParser.ugreenFinderProLocalName
             ],
             isConnectable: true,
             rssi: RSSI.doubleValue,
@@ -630,6 +704,19 @@ extension BLETrackerScanner: CBCentralManagerDelegate, CBPeripheralDelegate {
             rssi: RSSI.doubleValue,
             timestamp: nowUptime
         )
+
+        // Immediately initiate GATT connection when our bound connectable UGREEN Finder Pro is discovered
+        if peripheral.identifier == activeBoundTargetUUID,
+           packet.isConnectable != false {
+            if connectedTrackerPeripherals[peripheral.identifier] == nil {
+                peripheral.delegate = self
+                connectedTrackerPeripherals[peripheral.identifier] = peripheral
+            }
+            if peripheral.state == .disconnected {
+                central.connect(peripheral, options: nil)
+            }
+        }
+
         routeIncomingPacket(packet, nowUptime: nowUptime)
     }
 
@@ -799,10 +886,13 @@ extension BLETrackerScanner: CBCentralManagerDelegate, CBPeripheralDelegate {
         sessionMatcher = matcher
 
         guard let matchedSample else { return }
+        let isConnected = activeBoundTargetUUID
+            .flatMap { connectedTrackerPeripherals[$0]?.state == .connected } ?? false
         continuation.yield(
             TrackedBLESample(
                 sample: matchedSample,
-                updatedFingerprint: matcher.fingerprint
+                updatedFingerprint: matcher.fingerprint,
+                isGATTConnected: isConnected
             )
         )
     }

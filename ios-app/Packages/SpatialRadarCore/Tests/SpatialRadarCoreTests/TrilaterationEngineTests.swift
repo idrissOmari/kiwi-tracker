@@ -243,4 +243,57 @@ struct TrilaterationEngineTests {
         )
         #expect(abs(dotProduct) < 0.25, "Expected ~90° horizontal rotation in camera space, dot=\(dotProduct)")
     }
+
+    @Test("ProximityGuidancePolicy shows arrow only when > 1.0 m and switches to distance-only shrinking/growing at <= 1.0 m")
+    func switchesFromArrowAboveOneMeterToDistanceOnlyBelowOneMeter() {
+        var policy = ProximityGuidancePolicy(hideArrowBelowMeters: 1.0, restoreArrowAboveMeters: 1.15)
+        let forward = simd_float3(0, 0, -1)
+
+        // 1. At 2.4 m (> 1.0 m) -> shows directional arrow
+        let farStage = policy.evaluate(
+            guidanceState: .tracking(directionInCameraSpace: forward, worldEstimate: forward * 2.4, distanceMeters: 2.4, confidence: 0.72),
+            liveRadioDistanceMeters: 2.4,
+            rssiTrendDBm: 0.0
+        )
+        guard case .directionalArrow = farStage else {
+            Issue.record("Expected .directionalArrow at 2.4 m, got \(farStage)")
+            return
+        }
+
+        // 2. Approaching to 0.84 m (<= 1.0 m) -> hides arrow, shows distance-only with .decreasing trend
+        let closeStage = policy.evaluate(
+            guidanceState: .tracking(directionInCameraSpace: forward, worldEstimate: forward * 0.84, distanceMeters: 0.84, confidence: 0.80),
+            liveRadioDistanceMeters: 0.84,
+            rssiTrendDBm: 2.1
+        )
+        guard case let .closeRangeDistanceOnly(dist, trend) = closeStage else {
+            Issue.record("Expected .closeRangeDistanceOnly at 0.84 m, got \(closeStage)")
+            return
+        }
+        #expect(abs(dist - 0.84) < 0.01)
+        #expect(trend == .decreasing)
+
+        // 3. Slight jitter at 1.08 m (< 1.15 m hysteresis) -> stays in distance-only without flickering back to arrow
+        let hysteresisStage = policy.evaluate(
+            guidanceState: .tracking(directionInCameraSpace: forward, worldEstimate: forward * 1.08, distanceMeters: 1.08, confidence: 0.80),
+            liveRadioDistanceMeters: 1.08,
+            rssiTrendDBm: -0.2
+        )
+        guard case .closeRangeDistanceOnly = hysteresisStage else {
+            Issue.record("Expected hysteresis to hold .closeRangeDistanceOnly at 1.08 m, got \(hysteresisStage)")
+            return
+        }
+
+        // 4. Walking back out to 1.45 m (> 1.15 m) -> arrow reappears
+        let restoredArrow = policy.evaluate(
+            guidanceState: .tracking(directionInCameraSpace: forward, worldEstimate: forward * 1.45, distanceMeters: 1.45, confidence: 0.75),
+            liveRadioDistanceMeters: 1.45,
+            rssiTrendDBm: -1.8
+        )
+        guard case let .directionalArrow(_, _, _, outTrend) = restoredArrow else {
+            Issue.record("Expected .directionalArrow when stepping back to 1.45 m, got \(restoredArrow)")
+            return
+        }
+        #expect(outTrend == .increasing)
+    }
 }

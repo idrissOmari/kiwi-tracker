@@ -147,6 +147,96 @@ public struct CompassArrowDialView: View {
     }
 }
 
+// MARK: - Close-Range (< 1.0 m) Distance-Only View (No Arrow)
+
+/// Displayed strictly when `distanceMeters <= 1.0 m`: hides the directional arrow
+/// and focuses purely on the live distance and whether it is shrinking or growing.
+public struct CloseRangeDistanceOnlyView: View {
+    public let distanceMeters: Float
+    public let trend: ProximityDistanceTrend
+    public let smoothedRSSI: Double?
+
+    public init(
+        distanceMeters: Float,
+        trend: ProximityDistanceTrend,
+        smoothedRSSI: Double?
+    ) {
+        self.distanceMeters = distanceMeters
+        self.trend = trend
+        self.smoothedRSSI = smoothedRSSI
+    }
+
+    private var proximityFillScale: CGFloat {
+        // 1.0 m -> 0.55, 0.20 m -> 1.0
+        let normalized = 1.0 - min(max((distanceMeters - 0.20) / 0.85, 0.0), 1.0)
+        return CGFloat(0.55 + 0.45 * normalized)
+    }
+
+    private var trendPresentation: (title: String, icon: String, color: Color) {
+        switch trend {
+        case .decreasing:
+            return ("La distance se réduit — vous brûlez !", "arrow.down.right.and.arrow.up.left.circle.fill", .green)
+        case .increasing:
+            return ("La distance augmente — reculez d'un demi-pas", "arrow.up.left.and.arrow.down.right.circle.fill", .orange)
+        case .stable:
+            return ("Moins d'1 mètre — cherchez juste autour de l'iPhone", "checkmark.circle.fill", PulseFindTheme.emerald)
+        }
+    }
+
+    public var body: some View {
+        VStack(spacing: 18) {
+            ZStack {
+                Circle()
+                    .stroke(Color.white.opacity(0.18), lineWidth: 2)
+                    .frame(width: 236, height: 236)
+
+                Circle()
+                    .fill(trendPresentation.color.opacity(0.24))
+                    .frame(width: 224 * proximityFillScale, height: 224 * proximityFillScale)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(trendPresentation.color, lineWidth: 3)
+                    )
+                    .animation(.spring(response: 0.28, dampingFraction: 0.78), value: proximityFillScale)
+
+                VStack(spacing: 4) {
+                    Text("PROXIMITÉ < 1 M")
+                        .font(.caption2.weight(.heavy))
+                        .tracking(1.2)
+                        .foregroundStyle(Color.white.opacity(0.85))
+
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(String(format: "%.2f", distanceMeters))
+                            .font(.system(size: 56, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.white)
+                        Text("m")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(Color.white.opacity(0.85))
+                    }
+
+                    if let rssi = smoothedRSSI {
+                        Text(String(format: "%.0f dBm", rssi))
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(Color.white.opacity(0.75))
+                    }
+                }
+            }
+
+            Label(trendPresentation.title, systemImage: trendPresentation.icon)
+                .font(.subheadline.weight(.bold))
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .background(Color.black.opacity(0.68), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(trendPresentation.color.opacity(0.75), lineWidth: 1.5)
+                )
+                .foregroundStyle(trendPresentation.color == .orange ? .orange : .white)
+                .multilineTextAlignment(.center)
+        }
+    }
+}
+
 // MARK: - Calibration Walk Ring Overlay
 
 /// Orbital Calibration Walk ring displayed while walked span `< 1.5 m` or spatial confidence `< 0.45`.

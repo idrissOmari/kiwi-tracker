@@ -47,15 +47,17 @@ public struct ActiveRadarLocalizationView: View {
             RealityKitArrowView(session: viewModel.arPoseProvider.session)
                 .ignoresSafeArea()
 
-            // 2. Emerald proximity tint (< 1.2 m & confidence >= 0.65)
-            if viewModel.isCloseRangeFindMyReady {
+            // 2. Emerald proximity tint when inside <= 1.0 m close-range zone
+            if case .closeRangeDistanceOnly = viewModel.proximityGuidanceStage {
                 PulseFindTheme.emeraldProximityGradient
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
                     .transition(.opacity)
             }
 
-            // 3. Optical HUD: Top bar + Center 360° Compass Arrow + Bottom Distance Card
+            // 3. Optical HUD:
+            //    - Distance > 1.0 m (calibrated): 360° Compass Arrow + Distance card
+            //    - Distance <= 1.0 m: Arrow hidden, big live shrinking/growing Distance dial only
             VStack(spacing: 0) {
                 topStatusBar
                     .padding(.horizontal, 16)
@@ -66,15 +68,7 @@ public struct ActiveRadarLocalizationView: View {
 
                 Spacer()
 
-                // Center Compass Arrow (strictly hidden during Calibration Walk < 1.5 m)
-                if case let .arPrecisionLock(guidance) = viewModel.trackingMode,
-                   case let .tracking(directionInCameraSpace, _, _, _) = guidance {
-                    CompassArrowDialView(
-                        directionInCameraSpace: directionInCameraSpace,
-                        isCloseRangeEmerald: viewModel.isCloseRangeFindMyReady
-                    )
-                    .transition(.scale.combined(with: .opacity))
-                }
+                centerGuidanceOverlay
 
                 Spacer()
 
@@ -119,6 +113,13 @@ public struct ActiveRadarLocalizationView: View {
             Spacer()
 
             if viewModel.selectedTracker != nil {
+                HUDCircularIconButton(
+                    systemImage: "dot.radiowaves.left.and.right",
+                    accessibilityLabel: "Inspecter les trames reçues"
+                ) {
+                    viewModel.beginSignalMonitoringForSelectedTracker()
+                }
+
                 HUDCircularIconButton(
                     systemImage: "info.circle",
                     accessibilityLabel: "Détails du tracker"
@@ -175,50 +176,89 @@ public struct ActiveRadarLocalizationView: View {
         guard let tracker = viewModel.selectedTracker else {
             return "Recherche : Tracker"
         }
-        return "Recherche : \(tracker.label) (\(tracker.shortHardwareID))"
+        if viewModel.isTrackerGATTConnected {
+            return "\(tracker.label) • Connecté privé (4 Hz)"
+        }
+        return "Écoute : \(tracker.label) (\(tracker.shortHardwareID))"
+    }
+
+    @ViewBuilder
+    private var centerGuidanceOverlay: some View {
+        switch viewModel.proximityGuidanceStage {
+        case let .directionalArrow(directionInCameraSpace, _, _, _):
+            CompassArrowDialView(
+                directionInCameraSpace: directionInCameraSpace,
+                isCloseRangeEmerald: false
+            )
+            .transition(.scale.combined(with: .opacity))
+
+        case let .closeRangeDistanceOnly(distanceMeters, trend):
+            CloseRangeDistanceOnlyView(
+                distanceMeters: distanceMeters,
+                trend: trend,
+                smoothedRSSI: viewModel.latestSmoothedRSSI
+            )
+            .transition(.scale.combined(with: .opacity))
+
+        default:
+            EmptyView()
+        }
     }
 
     @ViewBuilder
     private var bottomGuidancePanel: some View {
-        switch viewModel.trackingMode {
-        case let .gpsMacroGuidance(distanceMeters, _, relativeAzimuthDegrees) where viewModel.targetCoordinate != nil:
+        if case let .gpsMacroGuidance(distanceMeters, _, relativeAzimuthDegrees) = viewModel.trackingMode,
+           viewModel.targetCoordinate != nil {
             GPSMacroCompassOverlay(
                 distanceMeters: distanceMeters,
                 relativeAzimuthDegrees: relativeAzimuthDegrees,
                 onImportTap: { isShowingCoordinateSheet = true }
             )
-
-        case let .bleCalibrationWalk(walkedMeters, requiredMeters, _):
-            CalibrationWalkRingView(
-                walkedMeters: walkedMeters,
-                requiredMeters: requiredMeters,
-                smoothedRSSI: viewModel.latestSmoothedRSSI
-            )
-
-        case let .arPrecisionLock(guidance):
-            if case let .tracking(_, _, distanceMeters, confidence) = guidance {
-                PrecisionTrackingCardView(
-                    distanceMeters: distanceMeters,
-                    confidence: confidence,
-                    smoothedRSSI: viewModel.latestSmoothedRSSI,
-                    rssiTrendDBm: viewModel.rssiTrendDBm,
-                    isCloseRangeEmerald: viewModel.isCloseRangeFindMyReady,
-                    onRingInFindMyTap: { viewModel.openAppleFindMyApp() }
-                )
-            } else {
+        } else {
+            switch viewModel.proximityGuidanceStage {
+            case .awaitingSignal:
                 CalibrationWalkRingView(
                     walkedMeters: 0,
                     requiredMeters: 1.5,
                     smoothedRSSI: viewModel.latestSmoothedRSSI
                 )
-            }
 
-        default:
-            CalibrationWalkRingView(
-                walkedMeters: 0,
-                requiredMeters: 1.5,
-                smoothedRSSI: viewModel.latestSmoothedRSSI
-            )
+            case let .calibratingForArrow(walkedMeters, requiredMeters, liveDistanceMeters, _):
+                VStack(spacing: 10) {
+                    Text(String(format: "Distance estimée : ~%.1f m (> 1 m)", liveDistanceMeters))
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Color.black.opacity(0.60), in: Capsule())
+                        .foregroundStyle(PulseFindTheme.ionCyan)
+
+                    CalibrationWalkRingView(
+                        walkedMeters: walkedMeters,
+                        requiredMeters: requiredMeters,
+                        smoothedRSSI: viewModel.latestSmoothedRSSI
+                    )
+                }
+
+            case let .directionalArrow(_, distanceMeters, confidence, trend):
+                PrecisionTrackingCardView(
+                    distanceMeters: distanceMeters,
+                    confidence: confidence,
+                    smoothedRSSI: viewModel.latestSmoothedRSSI,
+                    rssiTrendDBm: trend == .decreasing ? 2.0 : (trend == .increasing ? -2.0 : 0.0),
+                    isCloseRangeEmerald: false,
+                    onRingInFindMyTap: { viewModel.openAppleFindMyApp() }
+                )
+
+            case .closeRangeDistanceOnly:
+                Text("Flèche masquée sous 1 mètre — fiez-vous uniquement à la distance ci-dessus (reculez à > 1,15 m pour réafficher la flèche).")
+                    .font(.caption.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .foregroundStyle(Color.white.opacity(0.88))
+            }
         }
     }
 }

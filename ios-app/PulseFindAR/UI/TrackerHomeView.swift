@@ -87,7 +87,7 @@ public struct TrackerHomeView: View {
             stepChevron
             WorkflowStepBadge(number: "2", title: "Choisir", isActive: hasTrackers, isCompleted: false)
             stepChevron
-            WorkflowStepBadge(number: "3", title: "Signaux", isActive: hasTrackers, isCompleted: false)
+            WorkflowStepBadge(number: "3", title: "Localiser", isActive: hasTrackers, isCompleted: false)
         }
         .padding(12)
         .frame(maxWidth: .infinity)
@@ -235,13 +235,24 @@ public struct TrackerHomeView: View {
 
     private func bottomLocateBar(for tracker: TrackerFingerprint) -> some View {
         VStack(spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 Label("\(tracker.label) (\(tracker.shortHardwareID))", systemImage: tracker.iconName)
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(Color.white.opacity(0.85))
                     .lineLimit(1)
 
                 Spacer()
+
+                Button {
+                    viewModel.beginSignalMonitoringForSelectedTracker()
+                } label: {
+                    Label("Trames", systemImage: "dot.radiowaves.left.and.right")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .foregroundStyle(PulseFindTheme.ionCyan)
+                }
 
                 Button {
                     detailSheetTarget = IdentifiedSheetID(id: tracker.id)
@@ -256,12 +267,12 @@ public struct TrackerHomeView: View {
             }
 
             Button {
-                viewModel.beginSignalMonitoringForSelectedTracker()
+                viewModel.beginLocatingSelectedTracker()
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "dot.radiowaves.left.and.right")
+                    Image(systemName: "location.north.line.fill")
                         .font(.title3.weight(.bold))
-                    Text("Voir les signaux de « \(tracker.label) »")
+                    Text("Localiser « \(tracker.label) »")
                         .font(.headline)
                         .lineLimit(1)
                 }

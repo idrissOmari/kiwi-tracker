@@ -83,6 +83,12 @@ public struct TrackerDetailSheet: View {
             }
 
             Section("Identifiants Bluetooth & Signature Radio") {
+                if let localName = tracker.advertisedLocalName, !localName.isEmpty {
+                    detailRow(title: "Nom diffusé (LocalName)", value: localName)
+                }
+                if let txPower = tracker.advertisedTxPowerLevel {
+                    detailRow(title: "TxPower antenne annoncé", value: "\(txPower) dBm")
+                }
                 copyableDetailRow(
                     title: "UUID Bluetooth (CBPeripheral)",
                     value: tracker.activeSessionPeripheralID?.uuidString ?? "Non attribué"
@@ -159,12 +165,24 @@ public struct TrackerDetailSheet: View {
                     let id = tracker.id
                     dismiss()
                     Task { @MainActor in
+                        viewModel.beginLocating(trackerID: id)
+                    }
+                } label: {
+                    Label("Localiser « \(tracker.label) » (Flèche > 1 m / Distance < 1 m)", systemImage: "location.north.line.fill")
+                        .font(.headline)
+                        .foregroundStyle(PulseFindTheme.emerald)
+                }
+
+                Button {
+                    let id = tracker.id
+                    dismiss()
+                    Task { @MainActor in
                         viewModel.beginSignalMonitoring(trackerID: id)
                     }
                 } label: {
-                    Label("Voir les événements reçus en direct", systemImage: "dot.radiowaves.left.and.right")
-                        .font(.headline)
-                        .foregroundStyle(PulseFindTheme.emerald)
+                    Label("Voir les événements & trames Bluetooth", systemImage: "dot.radiowaves.left.and.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(PulseFindTheme.ionCyan)
                 }
 
                 Button(role: .destructive) {

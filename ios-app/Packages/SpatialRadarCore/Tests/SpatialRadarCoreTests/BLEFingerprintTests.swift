@@ -523,4 +523,66 @@ struct BLEFingerprintTests {
         #expect(inspected.decodedFields.contains(where: { $0.value == "FD44" }))
         #expect(inspected.rawDictionaryLines.count == 2)
     }
+
+    @Test("Strictly targets UGREEN Finder Pro (kCBAdvDataLocalName + FE2C 00BFA7) and calibrates TxPower -10 dBm")
+    func targetsRealUGREENFinderProPacketAndCalibratesTxPower() {
+        var evaluator = ProximityEnrollmentEvaluator(
+            minimumProximityRSSI: -62.0,
+            strictDetectionCutoffRSSI: -80.0,
+            requiredSampleCount: 2,
+            windowDurationSeconds: 10.0,
+            requireVerifiedTrackerSignature: true,
+            targetLocalNameFilter: "UGREEN Finder Pro",
+            manualConfirmationOnly: true
+        )
+
+        let otherFindMyID = UUID()
+        let ugreenProID = UUID()
+
+        // Non-UGREEN Find My packet is ignored when targetLocalNameFilter == "UGREEN Finder Pro"
+        _ = evaluator.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: otherFindMyID,
+                manufacturerData: appleOfflineFindingPayload,
+                rssi: -45.0,
+                timestamp: 1.0
+            )
+        )
+        #expect(evaluator.currentSnapshot().candidates.isEmpty)
+
+        // Real captured UGREEN Finder Pro frame (-57 dBm, TxPower -10, FE2C: 00BF A7, Connectable)
+        _ = evaluator.ingest(
+            BLEAdvertisementPacket(
+                peripheralID: ugreenProID,
+                localName: "UGREEN Finder Pro",
+                serviceDataHex: ["FE2C": "00BF A7"],
+                isConnectable: true,
+                txPowerLevel: -10,
+                rssi: -57.0,
+                timestamp: 1.5
+            )
+        )
+
+        let candidates = evaluator.currentSnapshot().candidates
+        #expect(candidates.count == 1)
+        #expect(candidates.first?.peripheralID == ugreenProID)
+
+        let fingerprint = evaluator.enrollCandidate(
+            peripheralID: ugreenProID,
+            label: "UGREEN Finder Pro",
+            iconName: "key.fill",
+            timestamp: 1.6
+        )
+        #expect(fingerprint?.advertisedLocalName == "UGREEN Finder Pro")
+        #expect(fingerprint?.advertisedTxPowerLevel == -10)
+        #expect(fingerprint?.calibratedTxPowerAt1m == -59.0)
+        #expect(fingerprint?.nonTrackerProfileWarningReason == nil)
+
+        // At -57 dBm with calibratedTxPowerAt1m = -59.0, distance is < 1.0 m (~0.84 m)
+        let dist = LogDistanceRadioModel.estimatedDistanceMeters(
+            smoothedRSSI: -57.0,
+            txPowerAt1m: fingerprint?.calibratedTxPowerAt1m ?? -59.0
+        )
+        #expect(dist < 1.0 && dist > 0.7)
+    }
 }

@@ -50,6 +50,14 @@ public enum LogDistanceRadioModel {
     public static let defaultTxPowerAt1m: Double = -59.0
     public static let defaultPathLossExponent: Double = 2.6
 
+    /// Converts CoreBluetooth `kCBAdvDataTxPowerLevel` (0m antenna output, e.g. `-10 dBm` on UGREEN Finder Pro)
+    /// into expected 1-meter reference RSSI (`txPower - 49 dB` at 2.4 GHz -> `-59 dBm`).
+    public static func calibratedTxPowerAt1m(fromAdvertisedTxPower advertisedTxPower: Int?) -> Double {
+        guard let advertisedTxPower else { return defaultTxPowerAt1m }
+        let derived = Double(advertisedTxPower) - 49.0
+        return derived.clamped(to: -68.0...(-48.0))
+    }
+
     public static func expectedRSSI(
         distanceMeters: Float,
         txPowerAt1m: Double = defaultTxPowerAt1m,
@@ -67,6 +75,142 @@ public enum LogDistanceRadioModel {
         let safeExponentDenominator = 10.0 * max(pathLossExponent, 1.0)
         let exponent = (txPowerAt1m - smoothedRSSI) / safeExponentDenominator
         return max(Float(pow(10.0, exponent)), minimumDistanceMeters)
+    }
+}
+
+// MARK: - Distance-Gated Arrow vs Close-Range (< 1 m) Presentation Policy
+
+public enum ProximityDistanceTrend: String, Sendable, Equatable {
+    case decreasing
+    case stable
+    case increasing
+}
+
+/// Enforces the UX rule:
+/// - Directional arrow is ONLY shown when distance `> 1.0 m` (and calibrated).
+/// - Once `<= 1.0 m` (with `1.15 m` exit hysteresis), the arrow is hidden and only live shrinking/growing distance is shown.
+public enum ProximityGuidanceStage: Sendable, Equatable {
+    case awaitingSignal
+    case calibratingForArrow(
+        walkedMeters: Float,
+        requiredMeters: Float,
+        liveDistanceMeters: Float,
+        trend: ProximityDistanceTrend
+    )
+    case directionalArrow(
+        directionInCameraSpace: simd_float3,
+        distanceMeters: Float,
+        confidence: Float,
+        trend: ProximityDistanceTrend
+    )
+    case closeRangeDistanceOnly(
+        distanceMeters: Float,
+        trend: ProximityDistanceTrend
+    )
+}
+
+public struct ProximityGuidancePolicy: Sendable {
+    public let hideArrowBelowMeters: Float
+    public let restoreArrowAboveMeters: Float
+
+    private var isInCloseRangeMode: Bool = false
+    private var smoothedDistanceBaseline: Float?
+
+    public init(
+        hideArrowBelowMeters: Float = 1.0,
+        restoreArrowAboveMeters: Float = 1.15
+    ) {
+        self.hideArrowBelowMeters = hideArrowBelowMeters
+        self.restoreArrowAboveMeters = max(restoreArrowAboveMeters, hideArrowBelowMeters)
+    }
+
+    public mutating func reset() {
+        isInCloseRangeMode = false
+        smoothedDistanceBaseline = nil
+    }
+
+    public mutating func evaluate(
+        guidanceState: RadarGuidanceState,
+        liveRadioDistanceMeters: Float?,
+        rssiTrendDBm: Double
+    ) -> ProximityGuidanceStage {
+        guard let currentDistance = Self.resolveDistance(from: guidanceState, fallbackLiveDistance: liveRadioDistanceMeters) else {
+            return .awaitingSignal
+        }
+
+        let trend = computeDistanceTrend(currentDistance: currentDistance, rssiTrendDBm: rssiTrendDBm)
+
+        if isInCloseRangeMode {
+            if currentDistance > restoreArrowAboveMeters {
+                isInCloseRangeMode = false
+            }
+        } else if currentDistance <= hideArrowBelowMeters {
+            isInCloseRangeMode = true
+        }
+
+        // Rule: at <= 1.0 m, never show the arrow — show only distance & whether it is shrinking or growing
+        if isInCloseRangeMode {
+            return .closeRangeDistanceOnly(distanceMeters: currentDistance, trend: trend)
+        }
+
+        switch guidanceState {
+        case .awaitingSignal:
+            return .awaitingSignal
+        case let .calibratingWalk(walkedMeters, requiredMeters):
+            return .calibratingForArrow(
+                walkedMeters: walkedMeters,
+                requiredMeters: requiredMeters,
+                liveDistanceMeters: currentDistance,
+                trend: trend
+            )
+        case let .tracking(directionInCameraSpace, _, distanceMeters, confidence):
+            return .directionalArrow(
+                directionInCameraSpace: directionInCameraSpace,
+                distanceMeters: distanceMeters,
+                confidence: confidence,
+                trend: trend
+            )
+        }
+    }
+
+    private static func resolveDistance(
+        from guidanceState: RadarGuidanceState,
+        fallbackLiveDistance: Float?
+    ) -> Float? {
+        if case let .tracking(_, _, distanceMeters, _) = guidanceState {
+            return distanceMeters
+        }
+        return fallbackLiveDistance
+    }
+
+    private mutating func computeDistanceTrend(
+        currentDistance: Float,
+        rssiTrendDBm: Double
+    ) -> ProximityDistanceTrend {
+        let distanceDelta: Float
+        if let baseline = smoothedDistanceBaseline {
+            distanceDelta = currentDistance - baseline
+            smoothedDistanceBaseline = baseline * 0.30 + currentDistance * 0.70
+        } else {
+            distanceDelta = 0
+            smoothedDistanceBaseline = currentDistance
+        }
+
+        // Immediate live radio trend takes priority on sharp reversals
+        if rssiTrendDBm >= 1.0 {
+            return .decreasing
+        }
+        if rssiTrendDBm <= -1.0 {
+            return .increasing
+        }
+
+        if distanceDelta < -0.03 {
+            return .decreasing
+        } else if distanceDelta > 0.03 {
+            return .increasing
+        } else {
+            return .stable
+        }
     }
 }
 

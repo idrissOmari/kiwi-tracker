@@ -144,9 +144,14 @@ public struct ProximityEnrollmentSheet: View {
         let snapshot = viewModel.enrollmentSnapshot
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Recherche de trackers Find My / UGREEN...", systemImage: "wave.3.right")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(PulseFindTheme.ionCyan)
+                Label(
+                    viewModel.strictUGREENFinderProOnlyDuringPairing
+                        ? "Filtre cible : « UGREEN Finder Pro »"
+                        : "Recherche de trackers BLE...",
+                    systemImage: "wave.3.right"
+                )
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(PulseFindTheme.ionCyan)
                 Spacer()
                 ProgressView()
                     .controlSize(.small)
@@ -196,6 +201,22 @@ public struct ProximityEnrollmentSheet: View {
 
             Toggle(
                 isOn: Binding(
+                    get: { viewModel.strictUGREENFinderProOnlyDuringPairing },
+                    set: { viewModel.setPairingStrictUGREENFinderProOnly($0) }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cibler uniquement « UGREEN Finder Pro »")
+                        .font(.caption.weight(.semibold))
+                    Text("Filtre strict sur kCBAdvDataLocalName = \"UGREEN Finder Pro\" (et Model ID FE2C 00BFA7).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(.green)
+
+            Toggle(
+                isOn: Binding(
                     get: { !viewModel.requireVerifiedTrackerSignatureDuringPairing },
                     set: { widen in viewModel.setPairingRequireVerifiedTrackerSignature(!widen) }
                 )
@@ -203,7 +224,7 @@ public struct ProximityEnrollmentSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Afficher aussi les balises BLE non standard")
                         .font(.caption.weight(.semibold))
-                    Text("Utile si le tracker n'émet pas encore en mode Apple Find My. Votre bracelet WHOOP et le Mac restent 100 % bloqués.")
+                    Text("Votre bracelet WHOOP et le Mac restent 100 % bloqués.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -250,16 +271,30 @@ public struct ProximityEnrollmentSheet: View {
                 let pairedID = fingerprint.id
                 dismiss()
                 Task { @MainActor in
-                    viewModel.beginSignalMonitoring(trackerID: pairedID)
+                    viewModel.beginLocating(trackerID: pairedID)
                 }
             } label: {
-                Label("Voir les événements reçus en direct", systemImage: "dot.radiowaves.left.and.right")
-                    .font(.headline)
+                Label("Localiser maintenant (Flèche > 1 m / Distance < 1 m)", systemImage: "location.north.line.fill")
+                    .font(.subheadline.weight(.bold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 13)
             }
             .buttonStyle(.borderedProminent)
             .tint(.green)
+
+            Button {
+                let pairedID = fingerprint.id
+                dismiss()
+                Task { @MainActor in
+                    viewModel.beginSignalMonitoring(trackerID: pairedID)
+                }
+            } label: {
+                Label("Voir les événements & trames reçus en direct", systemImage: "dot.radiowaves.left.and.right")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.bordered)
 
             Button {
                 dismiss()

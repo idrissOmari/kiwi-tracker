@@ -14,6 +14,8 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
     public var lastPayloadFingerprintHex: String?
     public let serviceUUIDs: [String]
     public var hasExplicitManufacturerData: Bool?
+    public var advertisedLocalName: String?
+    public var advertisedTxPowerLevel: Int?
     public let calibratedTxPowerAt1m: Double
     public var enrolledRSSIAtPairing: Double?
     public var activeSessionPeripheralID: UUID?
@@ -31,6 +33,8 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
         lastPayloadFingerprintHex: String? = nil,
         serviceUUIDs: [String] = [DecodedManufacturerSignature.findMyServiceUUID],
         hasExplicitManufacturerData: Bool? = nil,
+        advertisedLocalName: String? = nil,
+        advertisedTxPowerLevel: Int? = nil,
         calibratedTxPowerAt1m: Double = LogDistanceRadioModel.defaultTxPowerAt1m,
         enrolledRSSIAtPairing: Double? = nil,
         activeSessionPeripheralID: UUID? = nil,
@@ -47,6 +51,8 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
         self.lastPayloadFingerprintHex = lastPayloadFingerprintHex
         self.serviceUUIDs = serviceUUIDs.map { $0.uppercased() }
         self.hasExplicitManufacturerData = hasExplicitManufacturerData
+        self.advertisedLocalName = advertisedLocalName
+        self.advertisedTxPowerLevel = advertisedTxPowerLevel
         self.calibratedTxPowerAt1m = calibratedTxPowerAt1m
         self.enrolledRSSIAtPairing = enrolledRSSIAtPairing
         self.activeSessionPeripheralID = activeSessionPeripheralID
@@ -81,6 +87,13 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
         if let localServicesWarning = nonTrackerServiceReason {
             return localServicesWarning
         }
+        if let name = advertisedLocalName?.uppercased(),
+           BLEManufacturerParser.verifiedTrackerNameKeywords.contains(where: { name.contains($0) }) {
+            return nil
+        }
+        if serviceUUIDs.contains(BLEManufacturerParser.googleFastPairServiceUUID) {
+            return nil
+        }
         if companyID == DecodedManufacturerSignature.appleCompanyID,
            let payloadType,
            !serviceUUIDs.contains(DecodedManufacturerSignature.findMyServiceUUID),
@@ -89,7 +102,7 @@ public struct TrackerFingerprint: Codable, Sendable, Equatable, Identifiable {
         }
         if hasExplicitManufacturerData == false,
            Set(serviceUUIDs).isDisjoint(with: BLEManufacturerParser.verifiedTrackerServiceUUIDs) {
-            return "Périphérique BLE générique sans signature Apple Find My (ex. bracelet WHOOP ou accessoire connecté)"
+            return "Périphérique BLE générique sans signature tracker (ex. bracelet WHOOP ou accessoire connecté)"
         }
         return nil
     }

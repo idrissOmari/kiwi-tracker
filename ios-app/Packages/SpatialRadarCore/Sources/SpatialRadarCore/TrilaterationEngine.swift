@@ -87,6 +87,15 @@ public actor TrilaterationEngine {
         kalman.currentEstimate
     }
 
+    public func currentLiveDistanceMeters() -> Float? {
+        guard let smoothed = kalman.currentEstimate else { return nil }
+        return LogDistanceRadioModel.estimatedDistanceMeters(
+            smoothedRSSI: smoothed,
+            txPowerAt1m: txPowerAt1m,
+            pathLossExponent: pathLossExponent
+        )
+    }
+
     /// Positive when the live signal is getting stronger (approaching), negative when getting weaker.
     public func currentRSSITrendDBm() -> Double {
         latestRSSITrend

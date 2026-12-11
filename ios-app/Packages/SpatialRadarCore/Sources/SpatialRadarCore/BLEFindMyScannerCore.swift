@@ -111,6 +111,10 @@ public enum BLEManufacturerParser {
     /// Minimum hex character count (4 bytes = 8 hex chars) for a rotating payload to act as a unique tracker key.
     public static let minimumUniquePayloadHexLength = 8
 
+    public static let ugreenFinderProLocalName = "UGREEN Finder Pro"
+    public static let googleFastPairServiceUUID = "FE2C"
+    public static let ugreenFinderProFastPairModelID = "00BFA7"
+
     /// Verified BLE GATT Service UUIDs used by Apple Find My Network (`FD44`), DULT Trackers (`FCB2`), Eddystone (`FEAA`), and Find Me (`1802`).
     public static let verifiedTrackerServiceUUIDs: Set<String> = [
         "FD44", "FCB2", "FEAA", "1802"
@@ -243,10 +247,30 @@ public enum BLEManufacturerParser {
         return false
     }
 
-    /// Positive whitelist identifying genuine Apple Find My / DULT / UGREEN FineTrack tracker packets.
+    /// Strictly targets the `UGREEN Finder Pro` tracker via `kCBAdvDataLocalName` ("UGREEN Finder Pro")
+    /// or its official 24-bit Fast Pair Model ID (`FE2C: 00BFA7`).
+    public static func isUGREENFinderPro(_ packet: BLEAdvertisementPacket) -> Bool {
+        if let name = packet.localName,
+           name.range(of: ugreenFinderProLocalName, options: [.caseInsensitive]) != nil {
+            return true
+        }
+        if let fe2cHex = packet.serviceDataHex[googleFastPairServiceUUID] {
+            let compact = fe2cHex.replacingOccurrences(of: " ", with: "").uppercased()
+            if compact == ugreenFinderProFastPairModelID {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Positive whitelist identifying genuine Apple Find My / DULT / UGREEN Finder Pro tracker packets.
     public static func isVerifiedTrackerSignature(_ packet: BLEAdvertisementPacket) -> Bool {
         guard !isKnownNonTrackerDevice(packet) else {
             return false
+        }
+
+        if isUGREENFinderPro(packet) {
+            return true
         }
 
         if let signature = decode(packet.manufacturerData), signature.isAppleFindMyCompatible {
@@ -304,6 +328,9 @@ public enum BLEManufacturerParser {
         }
 
         let allServices = Set(packet.serviceUUIDs).union(packet.serviceDataHex.keys)
+        if isUGREENFinderPro(packet) {
+            return "UGREEN Finder Pro (FE2C • Model 0x00BFA7)"
+        }
         if allServices.contains(DecodedManufacturerSignature.findMyServiceUUID) {
             return "Service Apple Find My (FD44)"
         }
@@ -419,6 +446,7 @@ public struct ProximityEnrollmentEvaluator: Sendable {
     public let excludedPeripheralIDs: Set<UUID>
     public let excludedPayloadHexes: Set<String>
     public var requireVerifiedTrackerSignature: Bool
+    public var targetLocalNameFilter: String?
     public let manualConfirmationOnly: Bool
 
     public private(set) var blockedNonTrackerPacketCount: Int = 0
@@ -435,6 +463,7 @@ public struct ProximityEnrollmentEvaluator: Sendable {
         excludedPeripheralIDs: Set<UUID> = [],
         excludedPayloadHexes: Set<String> = [],
         requireVerifiedTrackerSignature: Bool = true,
+        targetLocalNameFilter: String? = nil,
         manualConfirmationOnly: Bool = false
     ) {
         self.minimumProximityRSSI = minimumProximityRSSI
@@ -445,6 +474,7 @@ public struct ProximityEnrollmentEvaluator: Sendable {
         self.excludedPeripheralIDs = excludedPeripheralIDs
         self.excludedPayloadHexes = excludedPayloadHexes
         self.requireVerifiedTrackerSignature = requireVerifiedTrackerSignature
+        self.targetLocalNameFilter = targetLocalNameFilter
         self.manualConfirmationOnly = manualConfirmationOnly
     }
 
@@ -499,7 +529,22 @@ public struct ProximityEnrollmentEvaluator: Sendable {
             return currentWaitingStatus()
         }
 
-        // 2. Positive Find My / Tracker signature filter (enabled by default)
+        // 2. Strict Local Name targeting (e.g. "UGREEN Finder Pro") when configured
+        if let nameFilter = targetLocalNameFilter?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !nameFilter.isEmpty {
+            let matchesTargetName: Bool
+            if nameFilter.caseInsensitiveCompare(BLEManufacturerParser.ugreenFinderProLocalName) == .orderedSame {
+                matchesTargetName = BLEManufacturerParser.isUGREENFinderPro(packet)
+            } else {
+                matchesTargetName = packet.localName?.range(of: nameFilter, options: [.caseInsensitive]) != nil
+            }
+            if !matchesTargetName {
+                ignoredUnverifiedPacketCount += 1
+                return currentWaitingStatus()
+            }
+        }
+
+        // 3. Positive Find My / Tracker signature filter (enabled by default)
         let isVerifiedTracker = BLEManufacturerParser.isVerifiedTrackerSignature(packet)
         if requireVerifiedTrackerSignature && !isVerifiedTracker {
             ignoredUnverifiedPacketCount += 1
@@ -622,6 +667,9 @@ public struct ProximityEnrollmentEvaluator: Sendable {
         let mergedServices = Array(
             Set(representativePacket.serviceUUIDs).union(representativePacket.serviceDataHex.keys)
         ).sorted()
+        let calibratedAt1m = LogDistanceRadioModel.calibratedTxPowerAt1m(
+            fromAdvertisedTxPower: representativePacket.txPowerLevel
+        )
 
         return TrackerFingerprint(
             label: label,
@@ -632,7 +680,9 @@ public struct ProximityEnrollmentEvaluator: Sendable {
             lastPayloadFingerprintHex: decoded?.rotatingPayloadHex,
             serviceUUIDs: mergedServices,
             hasExplicitManufacturerData: decoded != nil,
-            calibratedTxPowerAt1m: LogDistanceRadioModel.defaultTxPowerAt1m,
+            advertisedLocalName: representativePacket.localName,
+            advertisedTxPowerLevel: representativePacket.txPowerLevel,
+            calibratedTxPowerAt1m: calibratedAt1m,
             enrolledRSSIAtPairing: leader.averageRSSI,
             activeSessionPeripheralID: leader.peripheralID,
             lastSeenTimestamp: timestamp

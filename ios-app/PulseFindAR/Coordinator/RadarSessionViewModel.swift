@@ -45,6 +45,7 @@ public final class RadarSessionViewModel {
 
     private var engine: TrilaterationEngine
     private var handoffMachine = HybridTrackingStateMachine()
+    private var proximityPolicy = ProximityGuidancePolicy(hideArrowBelowMeters: 1.0, restoreArrowAboveMeters: 1.15)
 
     private var bleTask: Task<Void, Never>?
     private var signalMonitorTask: Task<Void, Never>?
@@ -70,15 +71,17 @@ public final class RadarSessionViewModel {
     /// Global Raw BLE Frame Sniffer & Byte-by-Byte Inspector mode
     public private(set) var isGlobalInspectorActive: Bool = false
     public private(set) var isGlobalInspectorPaused: Bool = false
-    public private(set) var globalSnifferFilter: GlobalBLESnifferFilter = .nearbyWithoutWearables
+    public private(set) var globalSnifferFilter: GlobalBLESnifferFilter = .ugreenFinderProOnly
     public private(set) var globalActiveEmitters: [SniffedBLEFrameRecord] = []
     public private(set) var globalRecentFrames: [SniffedBLEFrameRecord] = []
     public private(set) var globalTotalFramesSeen: Int = 0
     public private(set) var globalBlockedFramesCount: Int = 0
     public private(set) var globalBluetoothStateLabel: String = "Initialisation..."
 
-    /// Legacy AR + Compass mode (kept set aside per user request)
+    /// Active Localization mode (Arrow > 1.0 m, Distance-Only <= 1.0 m, Private 4 Hz GATT link)
     public private(set) var isLocatingActive: Bool = false
+    public private(set) var isTrackerGATTConnected: Bool = false
+    public private(set) var proximityGuidanceStage: ProximityGuidanceStage = .awaitingSignal
 
     public private(set) var userCoordinate: GeoCoordinate?
     public private(set) var userHeadingDegrees: Double = 0.0
@@ -90,6 +93,7 @@ public final class RadarSessionViewModel {
     public private(set) var enrollmentStatus: ProximityEnrollmentStatus = .waitingForCloseProximity(closestCandidate: nil)
     public private(set) var enrollmentSnapshot = EnrollmentScanSnapshot()
     public private(set) var requireVerifiedTrackerSignatureDuringPairing: Bool = true
+    public private(set) var strictUGREENFinderProOnlyDuringPairing: Bool = true
     public private(set) var isSimulationRunning: Bool = false
     public var importErrorMessage: String?
 
@@ -162,6 +166,7 @@ public final class RadarSessionViewModel {
         enrollmentStatus = .waitingForCloseProximity(closestCandidate: nil)
         enrollmentSnapshot = EnrollmentScanSnapshot()
         requireVerifiedTrackerSignatureDuringPairing = true
+        strictUGREENFinderProOnlyDuringPairing = true
 
         let resolvedLabel = resolvedEnrollmentLabel(from: label)
         let excludedIDs = catalog.excludedPeripheralIDs()
@@ -173,6 +178,7 @@ public final class RadarSessionViewModel {
                 trackerLabel: resolvedLabel,
                 iconName: iconName,
                 requireVerifiedTrackerSignature: true,
+                targetLocalNameFilter: BLEManufacturerParser.ugreenFinderProLocalName,
                 excludedPeripheralIDs: excludedIDs,
                 excludedPayloadHexes: excludedPayloads
             )
@@ -189,8 +195,19 @@ public final class RadarSessionViewModel {
         }
     }
 
+    public func setPairingStrictUGREENFinderProOnly(_ strictUGREENOnly: Bool) {
+        strictUGREENFinderProOnlyDuringPairing = strictUGREENOnly
+        bleScanner.setEnrollmentTargetLocalNameFilter(
+            strictUGREENOnly ? BLEManufacturerParser.ugreenFinderProLocalName : nil
+        )
+    }
+
     public func setPairingRequireVerifiedTrackerSignature(_ required: Bool) {
         requireVerifiedTrackerSignatureDuringPairing = required
+        if !required {
+            strictUGREENFinderProOnlyDuringPairing = false
+            bleScanner.setEnrollmentTargetLocalNameFilter(nil)
+        }
         bleScanner.setEnrollmentRequireVerifiedTrackerSignature(required)
     }
 
@@ -329,7 +346,7 @@ public final class RadarSessionViewModel {
         isLocatingActive = false
         isSignalMonitorActive = false
         isGlobalInspectorPaused = false
-        globalSnifferFilter = .nearbyWithoutWearables
+        globalSnifferFilter = .ugreenFinderProOnly
         globalActiveEmitters.removeAll()
         globalRecentFrames.removeAll()
         globalTotalFramesSeen = 0
@@ -383,7 +400,11 @@ public final class RadarSessionViewModel {
             lastPayloadFingerprintHex: decoded?.rotatingPayloadHex,
             serviceUUIDs: mergedServices,
             hasExplicitManufacturerData: decoded != nil,
-            calibratedTxPowerAt1m: LogDistanceRadioModel.defaultTxPowerAt1m,
+            advertisedLocalName: record.packet.localName,
+            advertisedTxPowerLevel: record.packet.txPowerLevel,
+            calibratedTxPowerAt1m: LogDistanceRadioModel.calibratedTxPowerAt1m(
+                fromAdvertisedTxPower: record.packet.txPowerLevel
+            ),
             enrolledRSSIAtPairing: record.packet.rssi,
             activeSessionPeripheralID: record.packet.peripheralID,
             lastSeenTimestamp: record.packet.timestamp
@@ -443,18 +464,23 @@ public final class RadarSessionViewModel {
         return out.joined(separator: "\n")
     }
 
-    // MARK: - Active AR + BLE Localization (Set Aside for Now)
+    // MARK: - Active AR + BLE Localization (Arrow > 1 m, Distance-Only <= 1 m)
 
     public func beginLocatingSelectedTracker() {
         guard let activeTracker = selectedTracker else { return }
-        stopSimulation()
+        stopAllSensors()
 
         engine = Self.makeEngine(for: activeTracker)
         handoffMachine = HybridTrackingStateMachine()
+        proximityPolicy.reset()
+        proximityGuidanceStage = .awaitingSignal
+        isTrackerGATTConnected = false
         guidanceState = .awaitingSignal
         latestSmoothedRSSI = nil
         rssiTrendDBm = 0.0
         trackingMode = Constants.defaultCalibrationTrackingMode
+        isSignalMonitorActive = false
+        isGlobalInspectorActive = false
         isLocatingActive = true
 
         arPoseProvider.startWorldTracking(resetAnchors: true)
@@ -477,6 +503,8 @@ public final class RadarSessionViewModel {
     public func stopLocalizationAndReturnHome() {
         stopAllSensors()
         isLocatingActive = false
+        isTrackerGATTConnected = false
+        proximityGuidanceStage = .awaitingSignal
         guidanceState = .awaitingSignal
         latestSmoothedRSSI = nil
         rssiTrendDBm = 0.0
@@ -507,6 +535,8 @@ public final class RadarSessionViewModel {
         Task { @MainActor in
             await engine.reset()
             handoffMachine = HybridTrackingStateMachine()
+            proximityPolicy.reset()
+            proximityGuidanceStage = .awaitingSignal
             guidanceState = .awaitingSignal
             latestSmoothedRSSI = nil
             rssiTrendDBm = 0.0
@@ -595,11 +625,13 @@ public final class RadarSessionViewModel {
                     cameraTransform: step.cameraTransform
                 )
                 let smoothedRSSI = await self.engine.currentSmoothedRSSI() ?? step.sample.rssi
+                let liveDistance = await self.engine.currentLiveDistanceMeters()
                 let trend = await self.engine.currentRSSITrendDBm()
                 self.rssiTrendDBm = trend
                 self.applyDomainUpdate(
                     guidance: nextGuidance,
                     smoothedRSSI: smoothedRSSI,
+                    liveRadioDistance: liveDistance,
                     timestamp: step.sample.timestamp
                 )
                 try? await Task.sleep(for: Constants.demoStepInterval)
@@ -693,11 +725,14 @@ public final class RadarSessionViewModel {
                 if Task.isCancelled || self.isSimulationRunning { break }
                 let reprojected = await self.engine.reproject(cameraTransform: pose)
                 guard reprojected != .awaitingSignal else { continue }
-                if let smoothed = self.latestSmoothedRSSI {
-                    self.applyDomainUpdate(
-                        guidance: reprojected,
-                        smoothedRSSI: smoothed,
-                        timestamp: ProcessInfo.processInfo.systemUptime
+                self.guidanceState = reprojected
+                if case let .tracking(newDirection, _, newDistance, newConfidence) = reprojected,
+                   case let .directionalArrow(_, _, _, existingTrend) = self.proximityGuidanceStage {
+                    self.proximityGuidanceStage = .directionalArrow(
+                        directionInCameraSpace: newDirection,
+                        distanceMeters: newDistance,
+                        confidence: newConfidence,
+                        trend: existingTrend
                     )
                 }
             }
@@ -719,6 +754,7 @@ public final class RadarSessionViewModel {
             )
             for await tracked in stream {
                 if Task.isCancelled { break }
+                self.isTrackerGATTConnected = tracked.isGATTConnected
                 self.persistRotatedFingerprintIfNeeded(tracked.updatedFingerprint)
 
                 let resolvedTransform: simd_float4x4
@@ -735,11 +771,13 @@ public final class RadarSessionViewModel {
                     cameraTransform: resolvedTransform
                 )
                 let smoothedRSSI = await self.engine.currentSmoothedRSSI() ?? tracked.sample.rssi
+                let liveDistance = await self.engine.currentLiveDistanceMeters()
                 let trend = await self.engine.currentRSSITrendDBm()
                 self.rssiTrendDBm = trend
                 self.applyDomainUpdate(
                     guidance: nextGuidance,
                     smoothedRSSI: smoothedRSSI,
+                    liveRadioDistance: liveDistance,
                     timestamp: tracked.sample.timestamp
                 )
             }
@@ -771,10 +809,17 @@ public final class RadarSessionViewModel {
     private func applyDomainUpdate(
         guidance: RadarGuidanceState,
         smoothedRSSI: Double,
+        liveRadioDistance: Float?,
         timestamp: TimeInterval
     ) {
         guidanceState = guidance
         latestSmoothedRSSI = smoothedRSSI
+
+        proximityGuidanceStage = proximityPolicy.evaluate(
+            guidanceState: guidance,
+            liveRadioDistanceMeters: liveRadioDistance,
+            rssiTrendDBm: rssiTrendDBm
+        )
 
         let fallbackGPS: HybridTrackingStateMachine.GPSFallbackContext?
         if let userCoordinate, let targetCoordinate {
@@ -790,9 +835,12 @@ public final class RadarSessionViewModel {
             fallbackGPS: fallbackGPS
         )
 
-        if case let .tracking(_, _, distanceMeters, confidence) = guidance {
+        switch proximityGuidanceStage {
+        case let .directionalArrow(_, distanceMeters, confidence, _):
             haptics.update(with: HapticPulseProfile(distanceMeters: distanceMeters, confidence: confidence))
-        } else {
+        case let .closeRangeDistanceOnly(distanceMeters, _):
+            haptics.update(with: HapticPulseProfile(distanceMeters: distanceMeters, confidence: 0.90))
+        default:
             haptics.stop()
         }
     }
